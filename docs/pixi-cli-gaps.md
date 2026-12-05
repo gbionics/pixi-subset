@@ -117,7 +117,9 @@ boundary in the extension.
 names and prefixes, so the wrapper does not parse Pixi manifests or lockfiles.
 Currently its roots correspond to Pixi's selected/best platform. Exporting roots
 for an explicitly requested platform would make `include --all` targeting a
-different platform precise without embedding manifest interpretation.
+different platform precise without embedding manifest interpretation. The wrapper
+rejects explicit target-platform snapshots if native info lacks this export,
+rather than silently using host-platform roots.
 
 `pixi subset doctor [--json]` checks advertised capability names. Presence in
 help alone does not establish correct source builds, filtering, task graphs or

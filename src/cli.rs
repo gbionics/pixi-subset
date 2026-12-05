@@ -147,7 +147,12 @@ impl NativeHelp {
         self.options.contains_key(&format!("--{name}"))
     }
 
-    pub fn scan(&self, arguments: &[OsString], run: bool) -> miette::Result<Scan> {
+    pub fn scan(
+        &self,
+        arguments: &[OsString],
+        run: bool,
+        manage_prune: bool,
+    ) -> miette::Result<Scan> {
         let mut result = Scan {
             args: Vec::new(),
             options: BTreeMap::new(),
@@ -168,7 +173,7 @@ impl NativeHelp {
                 index += 1;
                 continue;
             }
-            if text == "--prune" {
+            if text == "--prune" && manage_prune {
                 result.prune = true;
                 index += 1;
                 continue;
@@ -296,7 +301,7 @@ mod tests {
         .into_iter()
         .map(OsString::from)
         .collect();
-        let scan = help.scan(&args, true).unwrap();
+        let scan = help.scan(&args, true, true).unwrap();
         assert!(scan.prune);
         assert_eq!(
             scan.options.get("environment").and_then(|v| v.last()),
@@ -323,7 +328,9 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let help = NativeHelp::parse("      --config-file <PATH>\n").unwrap();
         let argument = OsString::from_vec(b"--config-file=/tmp/\xff.toml".to_vec());
-        let scan = help.scan(std::slice::from_ref(&argument), false).unwrap();
+        let scan = help
+            .scan(std::slice::from_ref(&argument), false, false)
+            .unwrap();
         assert_eq!(scan.args, [argument]);
         assert_eq!(
             scan.discovery(),
@@ -335,9 +342,18 @@ mod tests {
     }
 
     #[test]
+    fn non_materializing_options_are_never_consumed() {
+        let scan = NativeHelp::default()
+            .scan(&["--prune".into()], false, false)
+            .unwrap();
+        assert_eq!(scan.args, ["--prune"]);
+        assert!(!scan.prune);
+    }
+
+    #[test]
     fn explicit_boundary_is_preserved() {
         let scan = NativeHelp::default()
-            .scan(&["--".into(), "--prune".into()], true)
+            .scan(&["--".into(), "--prune".into()], true, true)
             .unwrap();
         assert!(!scan.prune);
         assert_eq!(scan.args, ["--", "--prune"]);

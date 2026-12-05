@@ -72,7 +72,9 @@ fn main() -> miette::Result<()> {
         return manage(invocation);
     }
     let native = pixi::help(&invocation.pixi, &invocation.verb)?;
-    let scan = native.scan(&invocation.args, invocation.verb == "run")?;
+    let materializes =
+        ["install", "run", "shell", "shell-hook"].contains(&invocation.verb.as_str());
+    let scan = native.scan(&invocation.args, invocation.verb == "run", materializes)?;
     if scan.has("help") || scan.has("h") || scan.has("script") {
         return pixi::run(pixi::child(
             &invocation.pixi,
@@ -85,8 +87,6 @@ fn main() -> miette::Result<()> {
             "--subset-file is managed by the extension; change the selection with include/exclude/reset"
         );
     }
-    let materializes =
-        ["install", "run", "shell", "shell-hook"].contains(&invocation.verb.as_str());
     let no_install = ["run", "shell", "shell-hook"].contains(&invocation.verb.as_str())
         && (scan.has("no-install")
             || env_flag("PIXI_NO_INSTALL")
@@ -129,7 +129,20 @@ fn main() -> miette::Result<()> {
         forwarded.extend(scan.args);
         return pixi::run(pixi::child(&invocation.pixi, &invocation.verb, &forwarded));
     }
-    let workspace = pixi::Workspace::discover(&invocation.pixi, &scan.discovery())?;
+    let mut discovery = scan.discovery();
+    if let Some(platform) = scan
+        .options
+        .get("platform")
+        .and_then(|values| values.last())
+    {
+        if !pixi::help(&invocation.pixi, "info")?.supports("platform") {
+            miette::bail!(
+                "native `pixi info --json` lacks --platform for target-specific dependency roots; see docs/pixi-cli-gaps.md"
+            );
+        }
+        discovery.extend([OsString::from("--platform"), platform.clone()]);
+    }
+    let workspace = pixi::Workspace::discover(&invocation.pixi, &discovery)?;
     let directory = workspace.root()?.join(".pixi");
     fs::create_dir_all(&directory).into_diagnostic()?;
     let guard = state_lock(&directory)?;

@@ -129,6 +129,20 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(rows[4]['missing'], ['--installed'])
         self.assertFalse((self.root / '.pixi').exists())
 
+    def test_nonmaterializing_flags_are_forwarded(self):
+        self.call('list', '--prune')
+        self.assertIn('--prune', self.calls()[-1])
+        self.call('tree', '--no-install')
+        self.assertEqual(self.calls()[-1].count('--no-install'), 1)
+        self.call('install', '--no-prune')
+        self.assertEqual(self.calls()[-1].count('--no-prune'), 1)
+
+    def test_target_platform_metadata_is_required(self):
+        result = self.call('install', '--platform', 'other-target', expected=1)
+        self.assertIn('lacks --platform', result.stderr)
+        self.assertEqual(self.calls()[-1], ['info', '--help'])
+        self.assertFalse((self.root / '.pixi').exists())
+
     def test_native_help_is_not_a_pinned_inventory(self):
         self.call('install', '--help')
         self.assertEqual(self.calls()[-1], ['install', '--help'])
