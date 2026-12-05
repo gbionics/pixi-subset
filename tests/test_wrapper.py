@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Generative Bionics S.R.L.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Subprocess tests of raw forwarding and the PROPOSED upstream CLI contract.
-
-These mocks establish wrapper behavior, not support in released Pixi versions.
+"""Subprocess tests of non-installing raw forwarding and selection management.
+Real installation/guard behavior is tested against Pixi by smoke.py.
 """
 import json
 import os
@@ -53,53 +52,6 @@ class WrapperTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / 'log').read_text().splitlines()]
 
-    def test_selection_snapshot_and_prune_are_delegated(self):
-        self.call('exclude', '--all')
-        self.call('include', 'planner')
-        self.call('exclude', '-e', 'dev', '--all')
-        state = (self.root / '.pixi/subset.toml').read_bytes()
-        self.call('install', '--future-option', 'two words', '-e', 'default', '-e', 'dev')
-        call = self.calls()[-1]
-        self.assertEqual(call[0], 'install')
-        self.assertIn('--no-prune', call)
-        self.assertIn('--frozen', call)
-        self.assertEqual(call[-6:], ['--future-option', 'two words', '-e', 'default', '-e', 'dev'])
-        snapshot = json.loads((self.root / 'snapshot').read_text())
-        self.assertEqual(snapshot['environments']['default']['packages'], ['planner'])
-        self.assertEqual(snapshot['environments']['dev']['packages'], [])
-        self.assertEqual(state, (self.root / '.pixi/subset.toml').read_bytes())
-        self.assertFalse(list((self.root / '.pixi').glob('subset-effective-*')))
-        self.call('install', '--prune')
-        self.assertIn('--prune', self.calls()[-1])
-        self.assertNotIn('--no-prune', self.calls()[-1])
-
-    def test_every_wrapped_verb_uses_the_external_executable(self):
-        for verb in ('install', 'run', 'shell', 'shell-hook', 'list', 'tree'):
-            with self.subTest(verb=verb):
-                args = ['echo', '--prune', '--other'] if verb == 'run' else []
-                self.call(verb, '--future-option=unicode-λ', *args)
-                call = self.calls()[-1]
-                self.assertEqual(call[0], verb)
-                self.assertIn('--future-option=unicode-λ', call)
-                if verb == 'list':
-                    self.assertIn('--installed', call)
-                    self.assertNotIn('--subset-file', call)
-                else:
-                    self.assertIn('--subset-file', call)
-                if verb == 'run':
-                    self.assertEqual(call[-3:], args)
-                    self.assertIn('--no-prune', call)
-
-    def test_missing_capabilities_fail_before_info_or_installation(self):
-        self.env['FAKE_PIXI_CAPABILITIES'] = '0'
-        result = self.call('install', expected=1)
-        self.assertIn('--subset-file', result.stderr)
-        self.assertIn('--no-prune', result.stderr)
-        self.assertEqual(self.calls(), [['install', '--help']])
-        self.assertFalse((self.root / '.pixi').exists())
-        self.call('install', '--prune', expected=1)
-        self.assertEqual(self.calls()[-1], ['install', '--help'])
-
     def test_noninstalling_and_script_calls_do_not_load_selection(self):
         self.env['FAKE_PIXI_CAPABILITIES'] = '0'
         for args in [('run', '--no-install', 'echo', '--prune'),
@@ -115,33 +67,73 @@ class WrapperTests(unittest.TestCase):
                     self.assertEqual(call, list(args))
         self.assertFalse((self.root / '.pixi').exists())
 
-    def test_failure_status_and_snapshot_cleanup(self):
+    def test_failure_status(self):
         self.env['FAKE_PIXI_EXIT'] = '7'
-        self.call('run', 'echo', expected=7)
-        self.assertFalse(list((self.root / '.pixi').glob('subset-effective-*')))
-
-    def test_doctor_reports_the_proposed_contract(self):
-        rows = json.loads(self.call('doctor', '--json').stdout)
-        self.assertTrue(all(not row['missing'] for row in rows))
-        self.env['FAKE_PIXI_CAPABILITIES'] = '0'
-        rows = json.loads(self.call('doctor', '--json', expected=1).stdout)
-        self.assertEqual(rows[0]['missing'], ['--subset-file', '--no-prune', '--prune'])
-        self.assertEqual(rows[4]['missing'], ['--installed'])
+        self.call('run', '--no-install', 'echo', expected=7)
         self.assertFalse((self.root / '.pixi').exists())
 
-    def test_nonmaterializing_flags_are_forwarded(self):
-        self.call('list', '--prune')
-        self.assertIn('--prune', self.calls()[-1])
-        self.call('tree', '--no-install')
-        self.assertEqual(self.calls()[-1].count('--no-install'), 1)
-        self.call('install', '--no-prune')
-        self.assertEqual(self.calls()[-1].count('--no-prune'), 1)
+    def test_doctor_checks_the_actual_only_interface(self):
+        report = json.loads(self.call('doctor', '--json').stdout)
+        self.assertTrue(report['install_only'])
+        self.assertEqual(self.calls()[-1], ['install', '--help'])
 
-    def test_target_platform_metadata_is_required(self):
-        result = self.call('install', '--platform', 'other-target', expected=1)
-        self.assertIn('lacks --platform', result.stderr)
-        self.assertEqual(self.calls()[-1], ['info', '--help'])
-        self.assertFalse((self.root / '.pixi').exists())
+    def test_source_and_pypi_are_delegated_not_rejected_by_type(self):
+        from conda_fixture import workspace, source_graph, pypi_graph
+        native = str(ROOT / '.pixi/envs/default' / ('Library/bin/pixi.exe' if os.name == 'nt' else 'bin/pixi'))
+        native = shutil.which('pixi') or native
+        for prepare, package in [(source_graph, 'planner'), (pypi_graph, 'demo')]:
+            with workspace() as graph, self.subTest(package=package):
+                prepare(graph)
+                metadata = subprocess.check_output([native, 'info', '--json', '-m', str(graph.manifest)], text=True)
+                (graph.root / 'metadata.json').write_text(metadata)
+                tree = subprocess.check_output([native, 'tree', '--json', '--no-install', '--frozen', '-m', str(graph.manifest)], text=True)
+                (graph.root / 'tree.json').write_text(tree)
+                self.env['FAKE_PIXI_METADATA'] = str(graph.root / 'metadata.json')
+                self.env['FAKE_PIXI_TREE_JSON'] = str(graph.root / 'tree.json')
+                self.env['FAKE_PIXI_INSTALL_EXIT'] = '7'
+                self.call('exclude', '--all'); self.call('include', package)
+                self.call('install', expected=7)
+                installation = self.calls()[-1]
+                self.assertEqual(installation[0], 'install')
+                self.assertIn('--only', installation)
+                self.assertIn(package, installation)
+                self.assertNotIn('--subset-file', installation)
+                # This verifies delegation only, not a real source/PyPI build.
+
+    def test_source_and_pypi_postconditions(self):
+        from conda_fixture import workspace, source_graph, pypi_graph
+        native = shutil.which('pixi') or str(ROOT / '.pixi/envs/default/bin/pixi')
+        for prepare, package in [(source_graph, 'planner'), (pypi_graph, 'demo')]:
+            with workspace() as graph, self.subTest(package=package):
+                subprocess.run([native, 'install', '--frozen', '--only', 'planner', '-m', str(graph.manifest)], capture_output=True, check=True)
+                prepare(graph)
+                prefix = graph.root / '.pixi/envs/default'
+                if package == 'demo':
+                    record = json.loads(next((prefix / 'conda-meta').glob('math-*.json')).read_text())
+                    record.update(name='python', version='3.14.6', files=[], paths_data={'paths': [], 'paths_version': 1})
+                    (prefix / 'conda-meta/python-3.14.6-0.json').write_text(json.dumps(record))
+                    site = prefix / 'lib/python3.14/site-packages'
+                    for distribution in ['demo', 'active']:
+                        metadata = site / f'{distribution}-1.0.dist-info/METADATA'
+                        metadata.parent.mkdir(parents=True, exist_ok=True)
+                        metadata.write_text(f'Name: {distribution}\nVersion: 1.0\n')
+                metadata = subprocess.check_output([native, 'info', '--json', '-m', str(graph.manifest)], text=True)
+                (graph.root / 'metadata.json').write_text(metadata)
+                tree = subprocess.check_output([native, 'tree', '--json', '--no-install', '--frozen', '-m', str(graph.manifest)], text=True)
+                (graph.root / 'tree.json').write_text(tree)
+                self.env['FAKE_PIXI_METADATA'] = str(graph.root / 'metadata.json')
+                self.env['FAKE_PIXI_TREE_JSON'] = str(graph.root / 'tree.json')
+                self.env['FAKE_PIXI_INSTALL_EXIT'] = '0'
+                self.call('exclude', '--all'); self.call('include', package)
+                self.call('install')
+                # The mock only returns success. These checks exercise inventory
+                # postconditions, not a live source build or wheel installation.
+                if package == 'demo':
+                    (site / 'active-1.0.dist-info/METADATA').write_text('Name: active\nVersion: 2.0\n')
+                else:
+                    next((prefix / 'conda-meta').glob('planner-*.json')).unlink()
+                failure = self.call('install', expected=1)
+                self.assertIn('returned success', failure.stderr)
 
     def test_native_help_is_not_a_pinned_inventory(self):
         self.call('install', '--help')
@@ -156,12 +148,6 @@ class WrapperTests(unittest.TestCase):
         self.assertIn('--no-install', self.calls()[-1])
         self.assertNotIn('--frozen', self.calls()[-1])
         self.assertFalse((self.root / '.pixi').exists())
-
-    def test_install_never_bypasses_selection_due_to_no_install_environment(self):
-        self.env['FAKE_PIXI_CAPABILITIES'] = '0'
-        self.env['PIXI_NO_INSTALL'] = 'true'
-        self.call('install', expected=1)
-        self.assertEqual(self.calls(), [['install', '--help']])
 
     def test_management_defaults_snapshot_and_stale_roots(self):
         self.call('exclude', '--all')

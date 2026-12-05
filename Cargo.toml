@@ -15,6 +15,9 @@ toml = "0.9"
 tempfile = "3"
 fs2 = "0.4"
 regex = "1"
+rattler_lock = { version = "0.34", default-features = false }
+rattler_conda_types = { version = "0.59", default-features = false }
+pep440_rs = "0.7"
 
 [profile.dev]
 debug = 0

@@ -21,8 +21,12 @@ report = {'version': subprocess.check_output([pixi, '--version'], text=True).str
 report['missing_options'] = {}
 for verb in ('install', 'run', 'shell', 'shell-hook', 'list', 'tree'):
     help_text = subprocess.check_output([pixi, verb, '--help'], text=True)
-    requested = ['subset-file', 'no-prune', 'prune'] if verb in ('install', 'run', 'shell', 'shell-hook') else ['installed'] if verb == 'list' else ['subset-file']
+    requested = ['no-prune', 'prune'] if verb == 'install' else []
     report['missing_options'][verb] = [f'--{name}' for name in requested if f'--{name}' not in help_text]
+
+info_help = subprocess.check_output([pixi, 'info', '--help'], text=True)
+report['missing_options']['info'] = [] if '--platform' in info_help else ['--platform']
+report['note'] = 'Native retention/pruning controls are proposed extensions. Rattler-backed inventory and graph views do not require subset-file or list --installed.'
 
 with workspace() as graph:
     def call(*args):

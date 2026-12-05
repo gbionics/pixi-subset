@@ -1,35 +1,85 @@
 # CLI compatibility
 
-pixi-subset invokes your installed `pixi` executable for all Pixi operations.
-No Pixi CLI schema is compiled into the extension. Native --help is forwarded
-verbatim; required option arity is discovered from that executable's help only
-to locate wrapper controls and the run-command boundary. Native arguments are
-forwarded as their original OsStrings, without canonicalization or shell parsing.
-New native flags are not rejected against a fixed allowlist.
+The installed Pixi executable owns installation, source builds, Python package
+installation, activation and command execution. Only released rattler_lock,
+rattler_conda_types and pep440_rs crates are linked for read-only planning and
+inventory checks. No Pixi Git dependencies, private prefix metadata manipulation,
+lockfile rewriting, shadow workspace or independent installer is used.
 
-Use canonical commands or the familiar aliases i, r, s, ls and t. Put native
-options after the verb. Put extension `--pixi PATH` before the verb. Workspace
-selection options may precede the verb. --prune before run's first command word
-belongs to the wrapper; after the command word or -- boundary it belongs to the
-command. --no-install, --as-is, --dry-run and a bare run do not materialize a
-selection. Explicit no-install and native lock-policy environment settings are
-respected. Script modes use the native script environment unchanged.
+## Delegation
 
-The read-only `pixi info --json` response supplies workspace discovery and roots.
-Persistent overrides remain .pixi/subset.toml; defaults remain pixi-subset.toml.
-An effective snapshot is closed before the child reads it, is removed on normal
-success/failure, and is not retained as state. The state lock is released before
-starting an interactive child. Child stdout, stderr and failure codes are
-preserved (Unix signals use conventional 128+signal exit status).
+Native --help is forwarded verbatim. Required option arity comes from installed
+help, not a compiled Pixi schema. Original OsString arguments are retained,
+including new native options, repeated options, short spellings and the run
+command boundary. Canonical verbs and i/r/s/ls/t aliases are accepted. --pixi
+belongs before the verb. Put native options after the verb.
 
-**Pixi 0.86 does not provide the native capabilities required for faithful subset
-execution.** All materializing calls fail before discovery/snapshot creation when
-required controls are absent. list requires actual installed inventory; tree
-requires native root filtering. These operations are also blocked when missing.
-Help and explicit non-installing/script passthrough remain available.
+Install delegates the original arguments after replacing workspace/environment
+routing and --only roots. Temporary --only must be inside the saved closure;
+--skip and --skip-with-deps remain native options and are reflected in expected
+inventory. Repeated environments and --all are materialized individually.
 
-See [the upstream gap report](pixi-cli-gaps.md) for missing/proposed flags,
-selection-cache bugs, the roots-file contract and executable reproductions.
-Use `pixi subset doctor` to inspect installed capabilities. No minimum executable
-version is assumed to imply behavioral support; flags and native semantics form
-the boundary. We no longer regenerate a version-specific CLI inventory.
+Run validates arguments/task resolution with a native dry run and installation
+disabled before materialization. Common configuration/install options are
+projected onto install using its live help. Run/shell/shell-hook execute with
+native installation disabled after all reached prefixes pass verification.
+The state lock is released before child processes. Native stdout/stderr and
+failure status propagate; Unix signals use conventional 128+signal exit codes.
+
+No-install/as-is/dry-run and script modes retain their documented bypass behavior.
+Scripts own their environment and lock policy. Frozen is the default for workspace
+calls. Explicit locked/frozen flags and native lock-policy environment variables
+are respected. --locked checks the full workspace before use, not a narrowed lock.
+
+## Read-only Rattler operations
+
+Workspace roots, prefixes and selected platforms come from pixi info --json.
+Rattler reads the complete lock, takes environment/platform runtime references,
+and traverses Conda MatchSpec dependencies without solving. Source build/host
+records remain untouched for native Pixi to consume. PyPI edges come from native
+marker/extras-aware tree JSON; a selected PyPI package also requires the locked
+Python interpreter and its Conda dependency closure.
+
+List reads actual PrefixRecords and Python dist-info/egg-info metadata, enriching
+it with native metadata where available. It includes inventory absent from the
+lock and overrides locked version/build data. Conda-owned distribution metadata
+is not duplicated. Text is tab-separated, not Pixi's aligned/colorized table.
+Python and .pth files are never executed for inventory discovery. Ambiguous names,
+duplicate metadata and legacy egg-link cases are rejected rather than guessed.
+Native field names are read from help; new display semantics may require renderer
+changes even though execution arguments are not restricted to a pinned schema.
+
+Tree queries native JSON and restricts it to the saved closure, including inverted
+ancestors. JSON retains native node metadata. Explicit target defaults need an
+explicit selection if info's roots describe a different selected platform.
+Switching a populated prefix to a different platform is refused because native
+Pixi can replace that prefix and discard unmanaged files.
+
+## Verification boundaries
+
+- Binary Conda packages: installed version, build, build number, and available
+  locked SHA256/MD5 metadata must agree.
+- Source Conda packages: installed presence is required; full locked records also
+  compare version/build. Partial source records have no version to compare.
+- PyPI distributions: installed presence and any locked version are checked using
+  PEP 440 equality. Unversioned local-source records can only be checked for
+  presence. Artifact hashes and rebuild/source freshness remain native Pixi's job.
+- Previously installed packages outside the requested closure must remain at their
+  previous versions/builds unless pruning was explicitly requested.
+
+A successful native install exit code is insufficient. Failed verification stops
+run/shell before starting the user command. It does not roll back native changes,
+repair fingerprints or claim to fix a native installer bug. Installation is
+refused up front when external inventory could be lost and no native retention
+control exists. Empty additive selections make no install call.
+
+Task planning uses native task-list JSON. Simple cross-environment dependencies
+are supported. Ambiguous feature definitions, unresolved default environments,
+templated dependencies and explicit-platform task plans need an authoritative
+native resolved-plan export; they fail before materialization. Use an executable
+or prepare the environments explicitly where appropriate.
+
+See [the CLI gap report](pixi-cli-gaps.md) and `pixi subset doctor`. Capability
+names in help alone do not prove behavioral correctness. Tests using source/PyPI
+fixtures and a mock installer verify planning, delegation and postconditions;
+they are not claims of live backend builds or wheel installations.

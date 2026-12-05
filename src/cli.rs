@@ -79,9 +79,9 @@ impl Invocation {
 
 pub fn print_help() {
     println!(
-        "pixi-subset {}\nPersistent checkout-local package selections\n\nUsage: pixi subset [--pixi PATH] [WORKSPACE OPTIONS] <COMMAND> [ARGS]...\n\nSelection commands:\n  include <PACKAGES>... | --all\n  exclude <PACKAGES>... | --all\n  reset\n  show [--json]\n\ndoctor [--json] reports missing native capabilities.
+        "pixi-subset {}\nPersistent checkout-local package selections\n\nUsage: pixi subset [--pixi PATH] [WORKSPACE OPTIONS] <COMMAND> [ARGS]...\n\nSelection commands:\n  include <PACKAGES>... | --all\n  exclude <PACKAGES>... | --all\n  reset\n  show [--json]\n\ndoctor [--json] reports native capabilities and verification limits.
 
-Wrapped commands: install, run, shell, shell-hook, list, tree\nNative arguments and native --help are forwarded to installed Pixi.\n--prune on materializing commands opts into removal.\n\nPixi 0.86 lacks the native subset controls required for materialization.\nSelection management and explicit no-install/script passthrough remain available.\nSee docs/pixi-cli-gaps.md for the proposed upstream options.",
+Wrapped commands: install, run, shell, shell-hook, list, tree\nNative arguments and native --help are forwarded to installed Pixi.\n--prune on materializing commands opts into removal.\n\nInstall delegates to native pixi install --only, with Rattler inventory checks.\nPixi 0.86 selective-install cache and retention limits are detected, not bypassed.\nSee docs/pixi-cli-gaps.md for remaining upstream gaps.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -95,6 +95,7 @@ struct OptionSpec {
 #[derive(Default, Debug)]
 pub struct NativeHelp {
     options: BTreeMap<String, OptionSpec>,
+    text: String,
 }
 
 #[derive(Debug)]
@@ -103,11 +104,45 @@ pub struct Scan {
     pub options: BTreeMap<String, Vec<OsString>>,
     pub positionals: Vec<OsString>,
     pub prune: bool,
+    pub native_options: Vec<(String, Vec<OsString>)>,
+    pub spans: Vec<(String, usize, usize)>,
 }
 
 impl Scan {
     pub fn has(&self, name: &str) -> bool {
         self.options.contains_key(name)
+    }
+    pub fn values(&self, name: &str) -> Vec<String> {
+        self.options
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect()
+    }
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.values(name).last().cloned()
+    }
+    pub fn project(&self, help: &NativeHelp, excluded: &[&str]) -> Vec<OsString> {
+        self.native_options
+            .iter()
+            .filter(|(name, _)| help.supports(name) && !excluded.contains(&name.as_str()))
+            .flat_map(|(_, tokens)| tokens.iter().cloned())
+            .collect()
+    }
+    pub fn without(&self, excluded: &[&str]) -> Vec<OsString> {
+        let mut keep = vec![true; self.args.len()];
+        for (name, start, end) in &self.spans {
+            if excluded.contains(&name.as_str()) {
+                keep[*start..*end].fill(false);
+            }
+        }
+        self.args
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(arg, _)| arg.clone())
+            .collect()
     }
     pub fn discovery(&self) -> Vec<OsString> {
         let mut args = Vec::new();
@@ -129,7 +164,10 @@ impl NativeHelp {
         let plain = ansi.replace_all(help, "");
         let pattern = Regex::new(r"(?m)^ {2,8}(?:(-[A-Za-z0-9]),?\s+)?(--[a-z][a-z0-9-]*)([^\n]*)")
             .into_diagnostic()?;
-        let mut result = Self::default();
+        let mut result = Self {
+            text: plain.to_string(),
+            ..Self::default()
+        };
         for capture in pattern.captures_iter(&plain) {
             let name = capture[2].trim_start_matches("--").to_string();
             // Optional booleans use [=<BOOL>] and do not consume the next word.
@@ -142,6 +180,22 @@ impl NativeHelp {
             }
         }
         Ok(result)
+    }
+    pub fn allowed_values(&self, name: &str) -> Vec<String> {
+        let Some(start) = self.text.find(&format!("--{name} <")) else {
+            return Vec::new();
+        };
+        let block = &self.text[start..];
+        let Some(start) = block.find("[possible values:") else {
+            return Vec::new();
+        };
+        block[start + 17..]
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .collect()
     }
     pub fn supports(&self, name: &str) -> bool {
         self.options.contains_key(&format!("--{name}"))
@@ -158,10 +212,14 @@ impl NativeHelp {
             options: BTreeMap::new(),
             positionals: Vec::new(),
             prune: false,
+            native_options: Vec::new(),
+            spans: Vec::new(),
         };
         let mut index = 0;
         let mut trailing = false;
         while index < arguments.len() {
+            let start = index;
+            let output_start = result.args.len();
             let arg = &arguments[index];
             let text = arg.to_string_lossy();
             if trailing || text == "--" {
@@ -227,6 +285,13 @@ impl NativeHelp {
                 } else {
                     OsString::new()
                 };
+                result
+                    .spans
+                    .push((spec.name.clone(), output_start, result.args.len()));
+                result.native_options.push((
+                    spec.name.clone(),
+                    arguments[start..=index.min(arguments.len() - 1)].to_vec(),
+                ));
                 result
                     .options
                     .entry(spec.name.clone())

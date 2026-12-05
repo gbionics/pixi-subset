@@ -1,79 +1,47 @@
-# Native Pixi CLI capabilities needed by pixi-subset
+# Remaining native Pixi CLI gaps
 
-The extension now executes the installed `pixi` for every Pixi operation. It no
-longer links `pixi_core`, `pixi_cli`, Pixi manifest/config crates or Rattler. This
-removes the embedded/external version split. The compatibility boundaries are
-native CLI behavior and the workspace metadata returned by `pixi info --json`.
+Installation stays with the installed `pixi install --only`. Published Rattler
+crates read the lockfile, traverse Conda dependencies and inspect prefix records;
+Python distribution metadata is read without executing Python. Source and PyPI
+packages are not categorically rejected: native Pixi owns their builds and
+installation, while its public tree JSON supplies marker-aware PyPI edges.
 
-**The options proposed below do not exist in Pixi 0.86.0.** They specify the
-upstream interface the wrapper is prepared to use. Equivalent upstream designs
-would also work, but would need a small adapter here. Their absence currently
-blocks subset install/run/shell/shell-hook/list/tree before any installation.
-Selection management, help, scripts, and explicit non-installing execution work.
-No silent fallback to installation through internal crates is provided.
+This path now supports fresh subsets, actual inventory listing, dependency trees,
+empty additive selections and static cross-environment tasks on Pixi 0.86. It no
+longer requires the previously proposed --subset-file / list --installed options.
+The remaining gaps below are checked rather than emulated with private APIs.
 
-## Missing controls
+## Required upstream fixes or controls
 
-| Proposed control | Commands | Required behavior |
+| Gap | Current wrapper behavior | Upstream improvement |
 | --- | --- | --- |
-| `--subset-file PATH` | install, run, shell, shell-hook, tree | Read per-environment dependency roots without modifying the workspace manifest or lock. Support an explicit empty array. Apply each reached environment's own roots, including task dependencies and source build/runtime dependency closure. |
-| `--no-prune` | install, run, shell, shell-hook | Retain installed packages outside the selected closure, **including packages absent from the current lockfile**. Continue to update/install selected packages as required. |
-| `--prune` | install, run, shell, shell-hook | Remove managed packages outside the selected closure, including a completely empty selection. Preserve unmanaged files; never replace the whole prefix. |
-| `--installed` | list | List actual installed versions/builds, including packages outside the lock. `--no-install` prevents installation but currently still lists the lock's full package set. |
+| Changed --only can return success without installing new roots | Verify required installed metadata; stop run/shell if incomplete | Selection-aware installation fingerprints/revalidation; a public reliable force-revalidation control could be a workaround |
+| Installed packages absent from the lock can be removed | Refuse installation before changing the prefix | An additive retention control such as **proposed** --no-prune, covering Conda and Python distributions outside the lock |
+| --only retains other locked packages rather than pruning | --prune fails if native install does not advertise it | A native exact-pruning control such as **proposed** --prune, preserving unmanaged files |
+| No native empty-root representation | Empty additive install is a no-op; empty pruning is rejected | An explicit empty roots argument/file representation for native pruning |
+| Native info exports roots for its selected platform | Require a saved selection when targeting another platform | Target-specific declared-root export from info --json |
+| Task list is not an authoritative resolved execution plan | Plan static task dependencies; reject ambiguous/default-environment/templated/explicit-platform cases | A read-only resolved task-plan JSON API, including each reached environment/platform |
 
-A roots-file option avoids command-line size limits and expresses empty selections
-and different roots for named environments. Repeated `--only` on every wrapped
-verb, plus a native empty-root and environment-map interface, would be another
-possible design. **Currently `--only` exists on install only**, so it cannot be
-blindly forwarded to run/shell/list/tree.
+The proposed --no-prune / --prune names are **not available in Pixi 0.86**.
+The wrapper checks installed capabilities instead of assuming a future version
+implements a particular behavior. Their presence alone is not behavioral proof.
 
-### Proposed roots-file contract
-
-The file contains effective selections, not just user overrides:
-
-```toml
-version = 1
-
-[environments.default]
-packages = ["planner", "perception"]
-
-[environments.dev]
-packages = []
-```
-
-The wrapper builds this snapshot from native workspace metadata, workspace
-selection defaults and checkout overrides. Missing environments must cause an
-error if reached, rather than silently reverting to the full environment.
-Only environments used by the requested native operation are materialized.
-The child must read the snapshot during its invocation, not store a reference to
-its temporary path. A stable digest of its effective contents must participate
-in installation revalidation.
-
-Native `--only` remains a temporary additional restriction **within** the saved
-subset's closure. `--skip` / `--skip-with-deps` retain their native semantics.
-Native Pixi must handle platform-specific roots, virtual packages, PyPI markers,
-source builds and task graphs. The wrapper must not reimplement those systems.
-No manifest/lock rewrite, shadow workspace or prefix-metadata invalidation is an
-acceptable substitute. All operations use the workspace's normal prefix.
-
-## Reproduced Pixi 0.86 behavior
-
-Run this self-contained probe from this repository:
+## Executable reproduction
 
 ```sh
 pixi run probe-pixi
-# or choose a particular installed executable:
+# or choose an executable:
 python tests/pixi_cli_probe.py /path/to/pixi
 ```
 
-It creates tiny local conda archives and temporary workspaces, uses frozen
-installation and never touches an existing workspace's prefix. Observations from
-Pixi 0.86.0 on Linux are saved in [pixi-0.86-probe.json](pixi-0.86-probe.json).
-The probe reports observations instead of requiring bugs to persist in later Pixi.
+The probe uses tiny local archives and temporary workspaces, frozen installation,
+and no existing user prefix. [pixi-0.86-probe.json](pixi-0.86-probe.json) records
+observations from Pixi 0.86.0 on Linux. It reports observations, not assertions that
+upstream bugs must persist on newer versions.
 
-### Changing --only can incorrectly reuse an installation
+### Changed selection revalidation
 
-For `planner -> math` and `perception -> math`, in a fresh prefix:
+For planner -> math and perception -> math in a fresh prefix:
 
 ```sh
 pixi install --frozen --only planner
@@ -81,50 +49,49 @@ pixi install --frozen --only perception
 ```
 
 Both return success. Actual inventory after the second invocation is still
-`math, planner`; **perception is missing**. A wrapper cannot rely on the command's
-success status to mean the new subset was materialized. This needs an upstream
-selection-aware fingerprint/revalidation fix, not just new flag spellings.
-A public force-revalidation option could be a workaround, but rebuilding or
-reinstalling the full environment is not equivalent to selective installation.
+math, planner; perception is missing. The subset wrapper compares required
+installed records and reports this error before starting a command/shell. A
+subsequent ordinary full install can encounter the same cached full-lock
+fingerprint; it must not be presented as a reliable repair of this bug.
 
-### --only does not provide complete additive/pruning controls
+### Retention outside the resolution
 
-Install a full environment containing `outsider`, remove `outsider` from its
-manifest and lock, then run `install --frozen --only planner`. Pixi removes
-`outsider`. Packages still represented by the lock but outside the --only closure
-remain installed. Thus current --only neither implements unconditional retention
-nor exact subset pruning. `--skip` cannot protect arbitrary inventory-only
-packages which have disappeared from the resolution.
+Install an environment containing outsider, remove outsider from its manifest
+and lock, then run install --frozen --only planner. Native Pixi removes outsider.
+Other locked packages outside the --only closure remain installed. Thus --only
+neither guarantees unconditional retention nor implements exact pruning. --skip
+cannot protect arbitrary inventory-only packages absent from the resolution.
 
-### An empty selection has no native representation
+The wrapper checks both Conda records and independently installed Python metadata
+before installation. Unexpected loss/change of retained inventory is also checked
+after installation. No rollback or private metadata/cache invalidation is used.
+Do not concurrently synchronize the same prefix with other Pixi processes: the
+read-only preflight and native installer do not form one shared transaction.
 
-`pixi install --only` without a value is a CLI error (exit 2). Omitting --only
-installs the full environment. Neither expresses an empty dependency-root set,
-particularly when pruning an existing prefix to empty. An empty array in the
-proposed roots file must mean empty, never the default full environment.
+### Empty roots and inventory
 
-### list --no-install describes resolution, not installed inventory
+install --only without a value is a CLI error (exit 2). Omitting --only installs
+the full environment. The wrapper never substitutes the latter for empty roots.
+An empty additive selection is safe without an installer call; empty pruning
+still needs upstream support.
 
-With only `planner, math` installed, `pixi list --json --no-install --frozen`
-reports `graphics, gui, math, perception, planner` from the full lock. A native
-installed-inventory mode is needed for subset list; filtering native JSON by
-reimplementing inventory discovery would restore an avoidable compatibility
-boundary in the extension.
+With only planner/math installed, list --json --no-install --frozen reports the
+full lock's graphics/gui/math/perception/planner. This is now handled locally:
+Rattler reads the actual prefix and the wrapper filters/enriches native metadata.
+A native installed-only list mode would still simplify the implementation, but
+is no longer required to make subset list work.
 
-## Metadata and compatibility
+## Source and Python verification
 
-`pixi info --json` provides manifest discovery, per-environment conda/PyPI root
-names and prefixes, so the wrapper does not parse Pixi manifests or lockfiles.
-Currently its roots correspond to Pixi's selected/best platform. Exporting roots
-for an explicitly requested platform would make `include --all` targeting a
-different platform precise without embedding manifest interpretation. The wrapper
-rejects explicit target-platform snapshots if native info lacks this export,
-rather than silently using host-platform roots.
+Source builds and PyPI installation are always delegated to Pixi. The wrapper
+checks the metadata available to it; it does not implement a second build system,
+wheel installer or marker evaluator. Native tree JSON evaluates PyPI markers and
+extras. Rattler runtime traversal leaves the full lock and source build/host data
+unchanged.
 
-`pixi subset doctor [--json]` checks advertised capability names. Presence in
-help alone does not establish correct source builds, filtering, task graphs or
-pruning; those require upstream behavioral tests. The wrapper's mock tests check
-argument/state transfer and guard rails, **not released-Pixi support**. The real
-0.86 integration checks exercise management, help, non-installing delegation and
-unsupported-operation failures. We do not claim a working subset installer on
-0.86 after this refactor.
+Binary archive version/build/hash metadata can be checked against the lock.
+Versioned Python distributions are checked by PEP 440 version equality. Partial
+source records and unversioned local Python sources only permit a presence check;
+source freshness and native build-cache behavior cannot be independently proved
+from those records. These limitations are reported by doctor and documented in
+[CLI compatibility](cli-compatibility.md).

@@ -24,4 +24,4 @@ if __name__ == '__main__':
         assert wrapper.stdout == native.stdout, f'{verb}: native help was not forwarded verbatim'
         assert options(native.stdout) == options(wrapper.stdout), verb
         print(f'{verb}: all {len(options(native.stdout))} advertised options delegated')
-    print('Help/option forwarding passed; execution still depends on native subset capabilities')
+    print('Help/option forwarding passed; native installation is separately verified')

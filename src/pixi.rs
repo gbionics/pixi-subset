@@ -1,15 +1,12 @@
 // Copyright (c) 2026 Generative Bionics S.R.L.
 // SPDX-License-Identifier: BSD-3-Clause
 //! The installed executable is the sole authority for workspace discovery,
-//! dependency interpretation, installation, activation and command execution.
-use crate::{
-    cli,
-    state::{Environment, Selection, State},
-};
+//! installation, activation and command execution. Released Rattler crates read
+//! lockfiles and inventory without embedding Pixi implementation crates.
+use crate::{cli, state::Selection};
 use miette::{Context, IntoDiagnostic};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -49,7 +46,7 @@ pub fn run(command: Command) -> miette::Result<()> {
     Ok(())
 }
 
-fn capture(mut command: Command) -> miette::Result<Vec<u8>> {
+pub fn capture(mut command: Command) -> miette::Result<Vec<u8>> {
     let output = command
         .stderr(Stdio::inherit())
         .output()
@@ -81,8 +78,48 @@ pub struct EnvironmentInfo {
     pub name: String,
     pub dependencies: Vec<String>,
     pub pypi_dependencies: Vec<String>,
+    #[serde(default)]
+    pub prefix: Option<PathBuf>,
+    #[serde(default)]
+    pub selected_platform: Option<Platform>,
+    #[serde(default)]
+    pub platforms: Vec<Platform>,
+    #[serde(default)]
+    pub tasks: Vec<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct Platform {
+    pub name: String,
+    pub subdir: String,
 }
 impl EnvironmentInfo {
+    pub fn prefix(&self) -> miette::Result<&Path> {
+        self.prefix
+            .as_deref()
+            .ok_or_else(|| miette::miette!("pixi info omitted the prefix for {}", self.name))
+    }
+    pub fn platform(&self, requested: Option<&str>) -> miette::Result<&Platform> {
+        if let Some(name) = requested {
+            if let Some(p) = self.platforms.iter().find(|p| p.name == name) {
+                return Ok(p);
+            }
+            let matches: Vec<_> = self.platforms.iter().filter(|p| p.subdir == name).collect();
+            if matches.len() == 1 {
+                return Ok(matches[0]);
+            }
+            miette::bail!(
+                "platform {name} is missing or ambiguous in {}; use its declared name",
+                self.name
+            );
+        }
+        self.selected_platform.as_ref().ok_or_else(|| {
+            miette::miette!(
+                "Pixi did not select a compatible platform for {}; specify --platform explicitly",
+                self.name
+            )
+        })
+    }
+
     pub fn declared(&self) -> Selection {
         self.dependencies
             .iter()
@@ -114,46 +151,4 @@ impl Workspace {
             .find(|e| e.name == name)
             .ok_or_else(|| miette::miette!("unknown environment {name}"))
     }
-    pub fn snapshot(&self, state: &State, defaults: &State) -> State {
-        State {
-            version: 1,
-            environments: self
-                .environments_info
-                .iter()
-                .map(|env| {
-                    let declared = env.declared();
-                    let packages = crate::state::canonical(
-                        &state.selection(&env.name, &defaults.selection(&env.name, &declared)),
-                        &declared,
-                    );
-                    (env.name.clone(), Environment { packages })
-                })
-                .collect::<BTreeMap<_, _>>(),
-        }
-    }
-}
-
-/// Capability names below describe a proposed upstream contract, not features
-/// claimed to exist in Pixi 0.86. Never quietly substitute incomplete --only
-/// behavior, change the lockfile or manipulate prefix metadata to emulate them.
-pub fn require_capabilities(verb: &str, help: &cli::NativeHelp, prune: bool) -> miette::Result<()> {
-    let required = if verb == "list" {
-        vec!["installed"]
-    } else if verb == "tree" {
-        vec!["subset-file"]
-    } else {
-        vec!["subset-file", if prune { "prune" } else { "no-prune" }]
-    };
-    let missing: Vec<_> = required
-        .into_iter()
-        .filter(|name| !help.supports(name))
-        .map(|name| format!("--{name}"))
-        .collect();
-    if !missing.is_empty() {
-        miette::bail!(
-            "installed `pixi {verb}` lacks native subset capabilities: {}. These are proposed upstream options, unavailable in Pixi 0.86. No installation was attempted. See docs/pixi-cli-gaps.md for the required semantics and reproductions",
-            missing.join(", ")
-        );
-    }
-    Ok(())
 }

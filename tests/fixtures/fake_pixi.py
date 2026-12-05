@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Generative Bionics S.R.L.
 # SPDX-License-Identifier: BSD-3-Clause
-"""A proposed-capability protocol test double, NOT an implementation of Pixi."""
+"""Native CLI test double for forwarding and postcondition tests."""
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,10 @@ if '--help' in args or '-h' in args:
   -m, --manifest-path <PATH>
   -w, --workspace <NAME>
   -s, --script <PATH>
+      --only <PACKAGE>
+      --skip <PACKAGE>
+      --skip-with-deps <PACKAGE>
+  -a, --all
   -n, --dry-run
       --config-file <PATH>
       --no-config
@@ -27,12 +31,10 @@ if '--help' in args or '-h' in args:
       --future-option <VALUE>
       --offline[=<BOOL>]
 ''')
-    if os.environ.get('FAKE_PIXI_CAPABILITIES', '1') == '1':
-        print('''      --subset-file <PATH>
-      --no-prune
-      --prune
-      --installed
-''')
+elif verb == 'info' and os.environ.get('FAKE_PIXI_METADATA'):
+    print(Path(os.environ['FAKE_PIXI_METADATA']).read_text())
+elif verb == 'tree' and os.environ.get('FAKE_PIXI_TREE_JSON'):
+    print(Path(os.environ['FAKE_PIXI_TREE_JSON']).read_text())
 elif verb == 'info':
     root = Path(os.environ['FAKE_PIXI_WORKSPACE'])
     print(json.dumps({'project_info': {'manifest_path': str(root / 'pixi.toml')},
@@ -40,18 +42,8 @@ elif verb == 'info':
                           {'name': name, 'dependencies': roots, 'pypi_dependencies': ['Py_Pkg']}
                           for name, roots in [('default', ['planner', 'perception']), ('dev', ['gui'])]]}))
 else:
-    if '--subset-file' in args:
-        path = Path(args[args.index('--subset-file') + 1])
-        snapshot = tomllib.loads(path.read_text())
-        assert snapshot['version'] == 1
-        Path(os.environ['FAKE_PIXI_SNAPSHOT']).write_text(json.dumps(snapshot))
-        # The snapshot is readable by a child, and the selection lock is released.
-        if os.name != 'nt':
-            import fcntl
-            with open(path.parent / 'subset.lock', 'a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if verb == 'list':
         print('[]')
     else:
         print('fake native output')
-    sys.exit(int(os.environ.get('FAKE_PIXI_EXIT', '0')))
+    sys.exit(int(os.environ.get('FAKE_PIXI_INSTALL_EXIT', os.environ.get('FAKE_PIXI_EXIT', '0')) if verb == 'install' else os.environ.get('FAKE_PIXI_EXIT', '0')))

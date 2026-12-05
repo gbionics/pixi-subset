@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Generative Bionics S.R.L.
 // SPDX-License-Identifier: BSD-3-Clause
 mod cli;
+mod distributions;
+mod locked;
+mod operations;
 mod pixi;
 mod state;
+mod views;
 
 use clap::{Args, Parser, Subcommand};
 use miette::IntoDiagnostic;
@@ -10,7 +14,6 @@ use state::{Selection, State};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::Write,
 };
 
 fn normalize_python_name(name: &str) -> String {
@@ -82,11 +85,6 @@ fn main() -> miette::Result<()> {
             &invocation.args,
         ));
     }
-    if scan.has("subset-file") {
-        miette::bail!(
-            "--subset-file is managed by the extension; change the selection with include/exclude/reset"
-        );
-    }
     let no_install = ["run", "shell", "shell-hook"].contains(&invocation.verb.as_str())
         && (scan.has("no-install")
             || env_flag("PIXI_NO_INSTALL")
@@ -110,76 +108,39 @@ fn main() -> miette::Result<()> {
         forwarded.extend(scan.args);
         return pixi::run(pixi::child(&invocation.pixi, &invocation.verb, &forwarded));
     }
-    pixi::require_capabilities(&invocation.verb, &native, scan.prune)?;
-    let mut forwarded = Vec::new();
-    if !scan.has("frozen")
-        && !scan.has("locked")
-        && !env_flag("PIXI_FROZEN")
-        && !env_flag("PIXI_LOCKED")
-    {
-        forwarded.push("--frozen".into());
-    }
-    if invocation.verb == "list" {
-        if !scan.has("installed") {
-            forwarded.push("--installed".into());
-        }
-        if !scan.has("no-install") {
-            forwarded.push("--no-install".into());
-        }
-        forwarded.extend(scan.args);
-        return pixi::run(pixi::child(&invocation.pixi, &invocation.verb, &forwarded));
-    }
-    let mut discovery = scan.discovery();
-    if let Some(platform) = scan
-        .options
-        .get("platform")
-        .and_then(|values| values.last())
-    {
-        if !pixi::help(&invocation.pixi, "info")?.supports("platform") {
-            miette::bail!(
-                "native `pixi info --json` lacks --platform for target-specific dependency roots; see docs/pixi-cli-gaps.md"
-            );
-        }
-        discovery.extend([OsString::from("--platform"), platform.clone()]);
-    }
-    let workspace = pixi::Workspace::discover(&invocation.pixi, &discovery)?;
+    let workspace = pixi::Workspace::discover(&invocation.pixi, &scan.discovery())?;
+    let name = operations::environment_name(&scan);
     let directory = workspace.root()?.join(".pixi");
     fs::create_dir_all(&directory).into_diagnostic()?;
     let guard = state_lock(&directory)?;
     let state = State::load(&directory.join("subset.toml"))?;
     let defaults = State::load(&workspace.root()?.join("pixi-subset.toml"))?;
-    let snapshot = workspace.snapshot(&state, &defaults);
-    let mut file = tempfile::Builder::new()
-        .prefix("subset-effective-")
-        .suffix(".toml")
-        .tempfile_in(&directory)
-        .into_diagnostic()?;
-    file.write_all(
-        toml::to_string_pretty(&snapshot)
-            .into_diagnostic()?
-            .as_bytes(),
-    )
-    .into_diagnostic()?;
-    // Close the handle before launching the child, including on Windows.
-    let path = file.into_temp_path();
     drop(guard);
-    forwarded.extend([
-        OsString::from("--subset-file"),
-        path.as_os_str().to_os_string(),
-    ]);
-    if materializes && (scan.prune || !scan.has("no-prune")) {
-        forwarded.push(if scan.prune { "--prune" } else { "--no-prune" }.into());
+    if invocation.verb == "list" {
+        operations::validate_locked(&invocation, &scan, &workspace, &name)?;
+        return views::list(&invocation, &scan, &native, &workspace, &name);
     }
-    if invocation.verb == "tree" && !scan.has("no-install") {
-        forwarded.push("--no-install".into());
+    if invocation.verb == "tree" {
+        operations::validate_locked(&invocation, &scan, &workspace, &name)?;
+        let (graph, roots) = operations::selected(
+            &workspace,
+            &state,
+            &defaults,
+            &name,
+            &scan,
+            &invocation.pixi,
+        )?;
+        return views::tree(
+            &invocation,
+            &scan,
+            &native,
+            &workspace,
+            &name,
+            &graph,
+            &roots,
+        );
     }
-    forwarded.extend(scan.args);
-    let status = pixi::status(pixi::child(&invocation.pixi, &invocation.verb, &forwarded))?;
-    drop(path);
-    if !status.success() {
-        pixi::exit_status(status);
-    }
-    Ok(())
+    operations::materialize(&invocation, &scan, &workspace, &state, &defaults)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -288,56 +249,37 @@ fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
     if !json && !invocation.args.is_empty() {
         miette::bail!("usage: pixi subset [--pixi PATH] doctor [--json]");
     }
-    let mut reports = Vec::new();
-    for verb in cli::WRAPPED {
-        let help = pixi::help(&invocation.pixi, verb)?;
-        let required = if verb == "list" {
-            vec!["installed"]
-        } else if verb == "tree" {
-            vec!["subset-file"]
-        } else {
-            vec!["subset-file", "no-prune", "prune"]
-        };
-        let missing: Vec<_> = required
-            .into_iter()
-            .filter(|name| !help.supports(name))
-            .map(|name| format!("--{name}"))
-            .collect();
-        reports.push(serde_json::json!({"command": verb, "missing": missing}));
-    }
+    let help = pixi::help(&invocation.pixi, "install")?;
+    let report = serde_json::json!({
+        "lockfile_and_conda_inventory": "published Rattler crates",
+        "installation": "external pixi install --only, with preflight and post-verification",
+        "install_only": help.supports("only"),
+        "prune": help.supports("prune"),
+        "no_prune": help.supports("no-prune"),
+        "source_and_pypi_installation": "delegated to Pixi; versioned records checked, partial/local sources checked for presence only",
+        "limitations": ["changed --only selection can return success without installing requested packages on Pixi 0.86", "inventory absent from the lock blocks installation unless native --no-prune is supported", "source rebuild freshness stays with Pixi; partial/local sources have no locked version to compare", "complex/templated task planning is rejected when it cannot be resolved from native JSON"]
+    });
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&reports).into_diagnostic()?
+            serde_json::to_string_pretty(&report).into_diagnostic()?
         );
     } else {
-        println!("Required upstream subset contract (proposed; not present in Pixi 0.86):");
-        for row in &reports {
-            let missing: Vec<_> = row["missing"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap())
-                .collect();
-            println!(
-                "{}: {}",
-                row["command"].as_str().unwrap(),
-                if missing.is_empty() {
-                    "available".into()
-                } else {
-                    format!("missing {}", missing.join(", "))
-                }
-            );
-        }
         println!(
-            "Correct selection-aware revalidation is also required; help alone does not establish behavioral compatibility. See docs/pixi-cli-gaps.md."
+            "Lockfile/inventory: released Rattler crates; install: external Pixi --only with verification."
+        );
+        println!(
+            "Native --only: {}; --prune: {}; --no-prune: {}",
+            help.supports("only"),
+            help.supports("prune"),
+            help.supports("no-prune")
+        );
+        println!(
+            "Source builds and PyPI stay with Pixi. Cache/retention limitations are checked, not bypassed. See docs/pixi-cli-gaps.md and `pixi run probe-pixi`."
         );
     }
-    if reports
-        .iter()
-        .any(|row| !row["missing"].as_array().unwrap().is_empty())
-    {
-        miette::bail!("native subset capabilities are missing; see docs/pixi-cli-gaps.md");
+    if !help.supports("only") {
+        miette::bail!("installed Pixi lacks install --only");
     }
     Ok(())
 }

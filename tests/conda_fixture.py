@@ -69,3 +69,39 @@ def workspace():
 def installed(root):
     return sorted(json.loads(path.read_text())["name"]
                   for path in (root / ".pixi/envs/default/conda-meta").glob("*.json"))
+
+
+def source_graph(graph):
+    """A partial source record for read-only graph/delegation tests, not a build."""
+    binary = next(p for p in graph.lock['packages'] if p.get('name') == 'planner')
+    old = binary['conda']
+    graph.lock['packages'].remove(binary)
+    identifier = 'planner[12345678] @ src/planner'
+    graph.lock['packages'].append({'conda_source': identifier, 'depends': ['math'],
+                                   'variants': {'target_platform': 'noarch'}})
+    for env in graph.lock['environments'].values():
+        for ref in env['packages'][graph.platform]:
+            if ref.get('conda') == old:
+                ref.clear(); ref['conda_source'] = identifier
+    graph.lockfile.write_text(json.dumps(graph.lock))
+    graph.before = (graph.manifest.read_bytes(), graph.lockfile.read_bytes())
+
+
+def pypi_graph(graph):
+    """Marker-aware PyPI metadata with a locked interpreter; never executes it."""
+    graph.manifest.write_text(graph.manifest.read_text() + '\n[pypi-dependencies]\ndemo = "*"\n')
+    python = dict(conda=(graph.root / 'python-3.14.6-0.tar.bz2').as_uri(), name='python',
+                  version='3.14.6', build='0', build_number=0, subdir='noarch', noarch='generic', depends=['math'])
+    graph.lock['packages'].append(python)
+    refs = [{'conda': python['conda']}]
+    for name in ('demo', 'active', 'inactive'):
+        location = (graph.root / f'{name}-1.0-py3-none-any.whl').as_uri()
+        entry = dict(pypi=location, name=name, version='1.0')
+        if name == 'demo':
+            entry['requires_dist'] = ["active; python_version >= '3.0'", "inactive; python_version < '3.0'"]
+        graph.lock['packages'].append(entry)
+        refs.append({'pypi': location})
+    for env in graph.lock['environments'].values():
+        env['packages'][graph.platform].extend(refs)
+    graph.lockfile.write_text(json.dumps(graph.lock))
+    graph.before = (graph.manifest.read_bytes(), graph.lockfile.read_bytes())

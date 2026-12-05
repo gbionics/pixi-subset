@@ -3,47 +3,67 @@
 ## Architecture
 
 - Project-owned code is Copyright (c) 2026 Generative Bionics S.R.L., BSD-3-Clause.
-  Preserve third-party notices in LICENSE and THIRD_PARTY_NOTICES.md.
-- README is for users. Architecture, invariants and test instructions belong here.
+  Preserve notices in LICENSE and THIRD_PARTY_NOTICES.md. README is user-facing;
+  architecture, constraints and maintenance notes belong here.
 - Use Rust, clap for extension selection commands, and miette diagnostics.
-- All Pixi operations MUST invoke the installed executable. Never add pixi_core,
-  pixi_cli, Pixi manifest/config libraries, Rattler or uv installer dependencies.
-  Do not parse/rewrite Pixi manifests or lockfiles, create shadow workspaces,
-  manipulate prefix records/fingerprints, or fall back to an embedded installer.
-- src/cli.rs handles extension controls and retains raw OsStrings. Inspect native
-  help for option arity, not a pinned schema or a native flag allowlist. Preserve
-  run's command boundary, unknown/new flags and native validation.
-- src/pixi.rs launches Pixi, discovers metadata through info --json, and checks
-  capabilities. src/main.rs orchestrates; src/state.rs persists selections.
-- The --subset-file / --no-prune / --prune / --installed contract is a PROPOSAL,
-  unavailable in Pixi 0.86. Fail clearly before installation if controls are
-  missing. Do not claim mock behavior proves native implementation support.
-- docs/pixi-cli-gaps.md and its observed JSON report explain exact limitations.
-  Matching flag names alone cannot prove native behavioral correctness.
+- NO Pixi Git/internal Rust dependencies. Released rattler_lock,
+  rattler_conda_types and pep440_rs are permitted for read-only lock traversal,
+  Conda inventory, MatchSpec parsing and version checks.
+- The user explicitly chose **external pixi install --only** for installation,
+  retaining checks for native limitations. Do not introduce a Rattler/uv installer,
+  rewrite the workspace manifest/lock, create a shadow workspace, or invalidate
+  private Pixi prefix/fingerprint metadata to work around bugs.
+- src/cli.rs retains raw OsStrings and queries live help for option arity, not a
+  pinned native schema. Preserve unknown/new flags and the run command boundary.
+- src/pixi.rs invokes Pixi and discovers workspace metadata via info --json.
+  src/locked.rs reads runtime graphs and Conda inventory. distributions.rs reads
+  dist-info/egg-info metadata without executing Python or .pth files.
+- operations.rs plans per-environment selections, preflights retention, invokes
+  external install --only and verifies before run/shell. views.rs implements
+  actual inventory and selected graph views using Rattler/native JSON.
+- PyPI marker/extras edges come from native tree --json --no-install --frozen;
+  do not reimplement Pixi marker interpretation. Retain the Python interpreter's
+  own Conda closure. Source runtime edges come from Rattler lock records; source
+  build/host package pools remain untouched for native Pixi.
+- Source/PyPI packages must not be categorically rejected. Verify what metadata
+  permits: binary Conda version/build/build-number/available hashes, source full
+  record version/build or partial presence, PyPI version or unversioned presence.
+  Build freshness and artifact verification stay with Pixi; never overclaim them.
 
-## State and execution invariants
+## State and installation invariants
 
 - Selection changes only affect .pixi/subset.toml. Defaults are pixi-subset.toml
-  beside the discovered manifest. State is per environment and checkout.
-- Missing override means defaults, or native declared roots if no defaults.
-  Explicit [] means empty. include --all snapshots currently reported roots.
-  Removed roots stay visible and can be excluded/reset; never silently drop them.
-- All operations use the ordinary workspace prefix. Retain installed packages by
-  default, including inventory absent from the lock. --prune is opt-in and must
-  preserve unmanaged files. --prune conflicts with non-installing passthrough.
-- Native Pixi must own resolution, source builds, dependency traversal, platform
-  interpretation, activation and task graphs, including each reached environment's
-  own subset. The effective snapshot includes all declared named environments.
-- Snapshot files are temporary, closed before native reads (also Windows), and
-  deleted on normal child success/failure. Release the state lock before the child.
-- Scripts have independent environments/lock policy and bypass workspace subsets.
-  Frozen is default for workspace calls; explicit locked/frozen flags or native
-  environment variables retain their meaning. no-install/as-is/dry-run bypass
-  materialization; no-install does not mean a selected environment was installed.
-- Native stdout/stderr and exit failures must propagate. Keep diagnostics off
-  activation stdout. Do not send messages or publish upstream issues unless asked.
-- Existing authorization to update traversaro/pixi-subset:first persists in this
-  conversation; do not overwrite unrelated remote changes or force-push.
+  beside the discovered manifest. State is per checkout and named environment.
+- Missing override means defaults or declared roots from native info. Explicit []
+  means empty. include --all is a snapshot. Removed roots remain visible and can
+  be excluded/reset; never silently drop them.
+- Read the full immutable lock; never solve. Native install uses --frozen by
+  default or the explicit --locked/native policy settings. Temporary --only roots
+  must stay within the saved selection closure. Skip filters stay native.
+- All operations use the ordinary prefix, including detached-prefix config.
+  Empty additive selections make no install call. Do not treat omitted --only as
+  empty: native omission installs everything.
+- Default retention includes Conda and Python inventory absent from the lock.
+  Refuse native installation up front when that inventory could be removed and
+  native --no-prune is absent. Also check unchanged retained versions afterward.
+- --prune requires a native pruning option, absent in 0.86. Empty pruning needs
+  an explicit native empty-root control. Never remove prefix files ourselves.
+- A native success exit code does not establish materialization. Verify required
+  records and stop before run/shell on missing/wrong versions. Detect native
+  changed --only cache failures; do not repair private metadata or claim rollback.
+- Native argument forwarding must not silently drop unknown install arguments.
+  Run uses a native no-install dry run before installation to validate arguments
+  and task resolution. Release the state lock before children/interactivity.
+- Plan static task dependencies across named environments via native task JSON;
+  ambiguous/default-environment/templated/explicit-platform plans require a native
+  resolved-plan export and must fail before installation. --skip-deps does not
+  bypass root task environment checks. --executable bypasses task lookup.
+- Avoid concurrent ordinary Pixi/subset operations: preflight inventory and the
+  native installer do not share one transaction. Refuse populated-prefix platform
+  switches that could let native Pixi replace unmanaged files.
+- Scripts have independent environments/lock policy and bypass workspace subset
+  management. No-install/as-is/dry-run bypass materialization, not verification
+  claims that a subset was previously installed. Preserve stdout/stderr/exit codes.
 
 ## Verification
 
@@ -58,32 +78,29 @@ pixi run audit-options
 pixi run probe-pixi
 ```
 
-Build-debug must precede Python integration tests. Unit tests cover selection
-state and lexical boundaries. test_wrapper.py compiles a tiny launcher for a
-Python mock with the proposed capabilities; this is a protocol test only.
-Test new native options, Unicode/OS arguments, independent script calls, stale
-roots, empty selections, repeated environments, defaults, failure cleanup,
-state-lock release, and fail-closed behavior before any installation.
+Build-debug precedes Python integration tests. smoke.py uses real native Pixi
+and tiny offline archives for fresh selective installation, actual inventory,
+retention, task environments, empty selections and guards against the 0.86 cache
+bug. It also checks native source/PyPI graph JSON and marker filtering.
 
-smoke.py uses real Pixi and tiny offline local archives to check native metadata,
-selection persistence, unchanged manifests/locks/prefixes, help forwarding and
-clear failures for unsupported subset operations. It does not claim installation
-works on 0.86. pixi_cli_probe.py reproduces native behavior in throwaway workspaces:
-changed --only selection, inventory-only retention, empty --only and list semantics.
-Report observations without asserting upstream bugs must persist forever.
+Mock tests cover raw forwarding, native failures and source/PyPI delegation.
+Metadata/postcondition fixtures are not claims of live backend builds or wheel
+installation. Keep those validation scopes explicit. probe-pixi reports native
+observations instead of requiring bugs to persist on later releases.
 
-No pinned CLI option snapshot is maintained; audit-options compares the actual
-installed executable's help with delegated help. When upstream changes the public
-subset contract, adapt the wrapper and behavioral tests together.
+No pinned CLI option inventory is maintained: audit compares installed native
+help with delegated help. New display semantics may require local renderer work.
+Keep docs/pixi-cli-gaps.md, doctor and README consistent with actual behavior.
 
-## Toolchain and CI
+## Toolchain and publishing
 
-- pixi.toml dependencies use lower bounds; pixi.lock and Cargo.lock retain exact
-  versions. Rust/Python/pkgconf come from the cached Pixi environment. No separate
-  setup-python or rustup/dtolnay installation in CI.
-- The wrapper is pure Rust and no longer needs OpenSSL or an explicit C compiler.
-- install-as / install-debug-as tasks build first, then scripts/install.py copies
-  the binary. Respect Cargo target variables, PIXI_HOME and --dest.
-- Resolve executable names with shutil.which; Path.resolve on bare pixi yields
-  a nonexistent workspace/pixi path. Resolve home defaults lazily when PIXI_HOME
-  exists, including Windows environments without home variables.
+- Manifest constraints use lower bounds; Cargo.lock/pixi.lock record exact versions.
+  Rust/Python/pkgconf come from the cached Pixi environment; no separate rustup or
+  setup-python in CI. Read-only Rattler crates do not need a native installer TLS
+  stack or an explicit C compiler.
+- install-as/install-debug-as build first and use scripts/install.py. Respect
+  Cargo target variables, PIXI_HOME and --dest. Resolve executables using
+  shutil.which and resolve home defaults lazily for Windows test environments.
+- Existing authorization to update traversaro/pixi-subset:first persists. Do not
+  force-push or overwrite unrelated remote changes. No upstream issue/comment
+  publication without explicit authorization.
