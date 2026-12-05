@@ -55,16 +55,27 @@ pixi subset shell
 ```
 
 Selection commands do not install packages, solve dependencies or modify your
-manifest/lockfile. Installation uses the saved roots and their dependency closure.
-Excluding a root does not prohibit its installation as another root's dependency.
+manifest/lockfile. Installation includes the packages you explicitly selected
+and all the dependencies they need.
+
+For example, if you select `planner` and `perception`, and both require `math`:
+
+- `pixi subset show` lists `planner` and `perception`.
+- `pixi subset install` also includes `math` automatically. You do not need to
+  select `math` yourself.
+
+Excluding a package only removes it from your explicit selection. It can still
+be installed if another selected package needs it. For example, excluding
+`planner` still leaves `math` required by `perception`.
+
 Installed packages are retained by default, subject to the checked native limits
 above. If a changed selection hits Pixi's cache bug, the operation reports an
 error; it does not silently proceed with an incomplete environment.
 
 | Command | Purpose |
 | --- | --- |
-| `include <PACKAGES>...` / `include --all` | Include roots or snapshot currently declared packages. |
-| `exclude <PACKAGES>...` / `exclude --all` | Remove explicit roots or select nothing. |
+| `include <PACKAGES>...` / `include --all` | Include named packages or select all currently declared packages. |
+| `exclude <PACKAGES>...` / `exclude --all` | Remove packages from your selection or select nothing. |
 | `reset` | Restore the workspace-defined default selection. |
 | `show [--json]` | Display explicitly selected packages. |
 | `install [--prune]` | Delegate selective installation and verify its result. |
@@ -88,9 +99,10 @@ pixi subset list --fields name,version --sort-by kind '^python'
 pixi subset tree --invert --json math
 ```
 
-Temporary `--only` roots must stay within the saved selection's closure. Repeated
-`-e` and install's `--all` use each environment's own selection. Static task
-dependencies across environments are planned using native JSON; ambiguous,
+Temporary `--only` selections must be among the packages you selected or their
+dependencies. Repeated `-e` and install's `--all` use each environment's own
+selection. Static task dependencies across environments are planned using native
+JSON; ambiguous,
 templated or otherwise unresolvable task plans fail before installation.
 
 `--no-install`, `--as-is`, `run --dry-run` and bare `run` bypass materialization.
@@ -122,12 +134,12 @@ packages = ["yarp", "idyntree", "pinocchio"]
 packages = ["planner", "perception"]
 ```
 
-Without a configured default, select all roots reported by `pixi info --json`.
+Without a configured default, select all packages declared for that environment.
 Use `exclude --all` before `include` to start empty. Overrides are saved per
 environment in `.pixi/subset.toml` and stay out of version control with `.pixi`.
 `reset` removes your override. `include --all` is a snapshot, not a rule that
-includes future dependencies. Removed roots remain visible in `show`; exclude
-them or reset to repair a stale selection.
+includes future dependencies. Packages removed from the workspace remain visible
+in `show`; exclude them or reset to update your selection.
 
 Ordinary `pixi install/run/shell` retain their full-environment semantics. Avoid
 simultaneous ordinary Pixi and subset operations on the same prefix; preflight
