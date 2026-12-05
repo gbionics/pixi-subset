@@ -1,0 +1,34 @@
+version: 7
+platforms:
+- name: linux-64
+  virtual-packages: []
+environments:
+  default:
+    channels: []
+    packages:
+      linux-64:
+      - conda: https://packages.invalid/linux-64/planner-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/perception-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/math-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/gui-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/graphics-1.0-0.conda
+  other:
+    channels: []
+    packages:
+      linux-64:
+      - conda: https://packages.invalid/linux-64/planner-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/perception-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/math-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/gui-1.0-0.conda
+      - conda: https://packages.invalid/linux-64/graphics-1.0-0.conda
+packages:
+- conda: https://packages.invalid/linux-64/planner-1.0-0.conda
+  depends: ['math']
+- conda: https://packages.invalid/linux-64/perception-1.0-0.conda
+  depends: ['math']
+- conda: https://packages.invalid/linux-64/math-1.0-0.conda
+  depends: []
+- conda: https://packages.invalid/linux-64/gui-1.0-0.conda
+  depends: ['graphics']
+- conda: https://packages.invalid/linux-64/graphics-1.0-0.conda
+  depends: []
