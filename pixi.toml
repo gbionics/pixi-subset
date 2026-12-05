@@ -13,18 +13,12 @@ test-scripts = "python -m unittest discover -s tests -p 'test_*.py'"
 lint = "cargo clippy --locked --all-targets -- -D warnings"
 fmt = "cargo fmt --all --check"
 smoke = "python tests/smoke.py target/debug/pixi-subset pixi"
-audit-options = "python tests/audit_options.py pixi target/debug/pixi-subset --check tests/fixtures/cli-options-0.86.0.json"
+audit-options = "python tests/audit_options.py pixi target/debug/pixi-subset"
+probe-pixi = "python tests/pixi_cli_probe.py pixi"
 
 [dependencies]
 rust = ">=1.100"
 python = ">=3.11"
 pixi = ">=0.86"
 pkgconf = ">=2.3"
-openssl = ">=3.0"
 
-[target.linux.dependencies]
-c-compiler = ">=1.11"
-
-[target.linux.activation.env]
-# Pair native C dependencies with the Pixi Rust toolchain's glibc sysroot.
-CC = "cc"

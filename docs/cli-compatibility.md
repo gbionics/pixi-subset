@@ -1,59 +1,35 @@
-# Pixi 0.86 command compatibility
+# CLI compatibility
 
-The six wrapped verbs reuse Pixi 0.86.0's Rust CLI definitions, including short
-flags, hidden aliases, conflicts, value parsers, and native help. Configuration
-and operational arguments are forwarded without shell interpolation. A
-regression inventory compares every advertised long option on install, run,
-shell, shell-hook, list and tree; it fails if any upstream option is missing.
+pixi-subset invokes your installed `pixi` executable for all Pixi operations.
+No Pixi CLI schema is compiled into the extension. Native --help is forwarded
+verbatim; required option arity is discovered from that executable's help only
+to locate wrapper controls and the run-command boundary. Native arguments are
+forwarded as their original OsStrings, without canonicalization or shell parsing.
+New native flags are not rejected against a fixed allowlist.
 
-| Verb | Scope and forwarding |
-| --- | --- |
-| `install` | Apply each environment's selection; support repeated `-e`, `--all`, named/physical platforms, native config, `--only`, `--skip`, `--skip-with-deps`, `--locked` and `--frozen`. |
-| `run` | Materialize all reached task environments, then forward native arguments with `--as-is`; preserve the command's argument boundary. `--no-install`, `--as-is`, `--dry-run`, or no task skip materialization. |
-| `shell` | Materialize, then forward configuration, activation and prompt flags with `--as-is`. Honor no-install controls. |
-| `shell-hook` | As for shell, including shell selection and JSON output. Native shell value validation happens before installation. |
-| `list` | Query native metadata without installing, then restrict to actual installed inventory. Support regex, explicit-only filter, platform, native JSON/alias, sort order and every native field. Metadata from the prefix overrides locked version/build data. |
-| `tree` | Query the native dependency graph without installing, then restrict to the selection's dependency closure. Support regex, inverted trees, platform and JSON. |
+Use canonical commands or the familiar aliases i, r, s, ls and t. Put native
+options after the verb. Put extension `--pixi PATH` before the verb. Workspace
+selection options may precede the verb. --prune before run's first command word
+belongs to the wrapper; after the command word or -- boundary it belongs to the
+command. --no-install, --as-is, --dry-run and a bare run do not materialize a
+selection. Explicit no-install and native lock-policy environment settings are
+respected. Script modes use the native script environment unchanged.
 
-## Intentional subset behavior
+The read-only `pixi info --json` response supplies workspace discovery and roots.
+Persistent overrides remain .pixi/subset.toml; defaults remain pixi-subset.toml.
+An effective snapshot is closed before the child reads it, is removed on normal
+success/failure, and is not retained as state. The state lock is released before
+starting an interactive child. Child stdout, stderr and failure codes are
+preserved (Unix signals use conventional 128+signal exit status).
 
-- Default lock policy is frozen. `--locked` validates the full workspace before
-  narrowing materialization. Subset operations do not solve/update the workspace
-  manifest or lockfile. Native script invocations are independent and retain
-  their own lock policy.
-- `--only` is an install option in Pixi 0.86, not an option of run or shell.
-  The extension does not forward a nonexistent option to those verbs. It uses
-  Pixi's install filtering in the materialization phase, followed by guarded
-  native operations. The in-memory view preserves source build/host records.
-- Temporary install filters must stay within the saved selection's closure;
-  they never change selection state. `--skip` / `--skip-with-deps` can deliberately
-  produce an incomplete environment, just as their native counterparts can.
-- Installed packages remain by default; `--prune` opts into removal. An empty
-  selection never means upstream's empty `--only` (which would install everything).
-- `--all` on install visits each compatible named environment. This is separate
-  from management's `include --all` / `exclude --all`.
-- Scripts (`--script`, stdin/URL scripts and experimental modes) are delegated
-  unchanged. Their environments belong to the script rather than the checkout's
-  selection; workspace subset state is neither read nor changed for them.
-- Package listings include retained packages outside the saved roots, including
-  installed packages outside the lock. JSON uses native metadata where available
-  and adds actual inventory. Unknown metadata stays absent; text is tab-separated
-  rather than Pixi's aligned/colorized table.
-- Tree JSON retains Pixi's node schema and text uses the same tree relationships.
-  Ancestors outside the selection are removed from inverted views.
-- The deprecated hidden `--no-lock-file-update` is rejected with a deprecation
-  error before materialization, matching the native operation's rejection.
-- `--no-progress` also hides embedded installer progress; `--color` controls
-  embedded diagnostics and tracing, respecting `NO_COLOR` / `FORCE_COLOR`.
-- `--pixi` and materializing verbs' `--prune` are extension-specific additions.
+**Pixi 0.86 does not provide the native capabilities required for faithful subset
+execution.** All materializing calls fail before discovery/snapshot creation when
+required controls are absent. list requires actual installed inventory; tree
+requires native root filtering. These operations are also blocked when missing.
+Help and explicit non-installing/script passthrough remain available.
 
-## Keeping coverage current
-
-`tests/audit_options.py` compares actual --help output and verifies there are no
-missing advertised options. `tests/fixtures/cli-options-0.86.0.json` records that
-inventory. Rust tests check native aliases, repeated environments, configuration
-flags and trailing command arguments. The integration test exercises forwarding,
-no-install/dry-run behavior, temporary filters, list options, inverted JSON trees,
-named environments, and selection/materialization invariants.
-
-Upstream definitions: [Pixi v0.86.0](https://github.com/prefix-dev/pixi/tree/v0.86.0/crates/pixi_cli/src).
+See [the upstream gap report](pixi-cli-gaps.md) for missing/proposed flags,
+selection-cache bugs, the roots-file contract and executable reproductions.
+Use `pixi subset doctor` to inspect installed capabilities. No minimum executable
+version is assumed to imply behavioral support; flags and native semantics form
+the boundary. We no longer regenerate a version-specific CLI inventory.

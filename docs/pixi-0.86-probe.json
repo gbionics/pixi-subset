@@ -1,0 +1,73 @@
+{
+  "version": "pixi 0.86.0",
+  "missing_options": {
+    "install": [
+      "--subset-file",
+      "--no-prune",
+      "--prune"
+    ],
+    "run": [
+      "--subset-file",
+      "--no-prune",
+      "--prune"
+    ],
+    "shell": [
+      "--subset-file",
+      "--no-prune",
+      "--prune"
+    ],
+    "shell-hook": [
+      "--subset-file",
+      "--no-prune",
+      "--prune"
+    ],
+    "list": [
+      "--installed"
+    ],
+    "tree": [
+      "--subset-file"
+    ]
+  },
+  "first_only_planner": [
+    "math",
+    "planner"
+  ],
+  "second_only_perception": [
+    "math",
+    "planner"
+  ],
+  "selection_change_installed_perception": false,
+  "native_list_no_install_names": [
+    "graphics",
+    "gui",
+    "math",
+    "perception",
+    "planner"
+  ],
+  "native_list_matches_prefix": false,
+  "before_removing_outsider_from_lock": [
+    "graphics",
+    "gui",
+    "math",
+    "outsider",
+    "perception",
+    "planner"
+  ],
+  "after_only_with_inventory_outside_lock": [
+    "graphics",
+    "gui",
+    "math",
+    "perception",
+    "planner"
+  ],
+  "outside_lock_inventory_retained": false,
+  "empty_only_exit_code": 2,
+  "empty_only_installed": [],
+  "omitting_only_installed": [
+    "graphics",
+    "gui",
+    "math",
+    "perception",
+    "planner"
+  ]
+}

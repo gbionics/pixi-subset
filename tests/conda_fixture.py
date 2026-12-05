@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Generative Bionics S.R.L.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Tiny offline conda graph, shared by integration tests and native CLI probes."""
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+
+@contextmanager
+def workspace():
+    with tempfile.TemporaryDirectory(prefix="pixi-subset-test-") as directory:
+        root = Path(directory)
+        channel = root / "channel" / "noarch"
+        channel.mkdir(parents=True)
+        graph = {"planner": ["math"], "perception": ["math"], "math": [], "gui": ["graphics"], "graphics": []}
+        records = []
+        for name, deps in {**graph, "outsider": []}.items():
+            archive = channel / f"{name}-1.0-0.tar.bz2"
+            payload_path = f"share/subset-test/{name}.txt"
+            index = dict(name=name, version="1.0", build="0", build_number=0,
+                         subdir="noarch", noarch="generic", depends=deps)
+            files = {"info/index.json": json.dumps(index).encode(),
+                     "info/files": (payload_path + "\n").encode(),
+                     payload_path: name.encode()}
+            with tarfile.open(archive, "w:bz2") as package:
+                for path, data in files.items():
+                    entry = tarfile.TarInfo(path)
+                    entry.size = len(data)
+                    entry.mode = 0o644
+                    package.addfile(entry, io.BytesIO(data))
+            records.append(dict(conda=archive.as_uri(), name=name, version="1.0", build="0",
+                                build_number=0, subdir="noarch", noarch="generic", depends=deps,
+                                sha256=hashlib.sha256(archive.read_bytes()).hexdigest()))
+        outsider = records.pop()
+        platform = "win-64" if os.name == "nt" else ("osx-arm64" if sys.platform == "darwin" and os.uname().machine == "arm64" else "osx-64" if sys.platform == "darwin" else "linux-64")
+        manifest = root / "pixi.toml"
+        manifest.write_text(f'''[workspace]
+    name = "subset-integration"
+    channels = []
+    platforms = ["{platform}"]
+    [dependencies]
+    planner = "*"
+    perception = "*"
+    gui = "*"
+    [environments]
+    other = []
+    [tasks]
+    hello = "echo subset-task"
+    cross = {{ depends-on = [{{ task = "hello", environment = "other" }}] }}
+    ''')
+        # JSON is a YAML subset and is accepted by rattler_lock.
+        lock = dict(version=7, platforms=[dict(name=platform, **{"virtual-packages": []})],
+                    environments={name: dict(channels=[], packages={platform: [dict(conda=r["conda"]) for r in records]}) for name in ("default", "other")},
+                    packages=records)
+        lockfile = root / "pixi.lock"
+        lockfile.write_text(json.dumps(lock))
+        before = (manifest.read_bytes(), lockfile.read_bytes())
+    
+        yield SimpleNamespace(root=root, manifest=manifest, lockfile=lockfile, before=before,
+                              graph=graph, lock=lock, outsider=outsider, platform=platform)
+
+
+def installed(root):
+    return sorted(json.loads(path.read_text())["name"]
+                  for path in (root / ".pixi/envs/default/conda-meta").glob("*.json"))

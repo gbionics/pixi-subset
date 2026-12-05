@@ -22,10 +22,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: pixi-${{ hashFiles('pixi.lock') }}
-      - run: pixi run --frozen test-scripts
       - run: pixi run --frozen fmt
       - run: pixi run --frozen lint
       - run: pixi run --frozen test
       - run: pixi run --frozen build-debug
+      - run: pixi run --frozen test-scripts
       - run: pixi run --frozen smoke
       - run: pixi run --frozen audit-options
+      - run: pixi run --frozen probe-pixi
