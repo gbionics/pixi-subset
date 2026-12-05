@@ -1,26 +1,47 @@
 // Copyright (c) 2026 Generative Bionics S.R.L.
 // SPDX-License-Identifier: BSD-3-Clause
-
+mod cli;
 mod install;
 mod state;
+mod views;
 
-use clap::{Args, Parser, Subcommand};
-use clap_verbosity_flag::Verbosity;
+use clap::{ArgMatches, FromArgMatches};
 use miette::{Context, IntoDiagnostic};
-use pixi_core::workspace::{DiscoveryStart, WorkspaceLocator};
-use pixi_manifest::FeaturesExt;
+use pixi_core::{
+    Workspace,
+    workspace::{DiscoveryStart, WorkspaceLocator},
+};
+use pixi_manifest::{FeaturesExt, HasWorkspaceManifest, PixiPlatformName};
 use serde::Serialize;
 use state::{Selection, State};
+use std::{
+    fs,
+    fs::OpenOptions,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
 
-fn normalize_python_name(name: &str) -> String {
-    regex::Regex::new("[-_.]+")
-        .expect("constant regex")
-        .replace_all(&name.to_ascii_lowercase(), "-")
-        .into_owned()
+fn platform<'a>(
+    environment: &pixi_core::workspace::Environment<'a>,
+    target: Option<&PixiPlatformName>,
+) -> Option<&'a pixi_manifest::PixiPlatform> {
+    target
+        .and_then(|name| {
+            environment
+                .workspace_manifest()
+                .workspace
+                .platform_by_name(name)
+        })
+        .or_else(|| environment.installed_resolved_platform())
+        .or_else(|| environment.best_declared_platform())
 }
 
-fn declared_packages(environment: &pixi_core::workspace::Environment<'_>) -> Selection {
-    let platform = environment.installed_or_best_declared_platform();
+fn declared_packages(
+    environment: &pixi_core::workspace::Environment<'_>,
+    target: Option<&PixiPlatformName>,
+) -> Selection {
+    let platform = platform(environment, target);
     environment
         .combined_dependencies(platform)
         .names()
@@ -34,31 +55,26 @@ fn declared_packages(environment: &pixi_core::workspace::Environment<'_>) -> Sel
         .collect()
 }
 
-/// Follow only the requested task graph, including explicitly named dependency
-/// environments, before invoking Pixi with --as-is for the whole task graph.
 fn task_environments(
-    workspace: &pixi_core::Workspace,
+    workspace: &Workspace,
     environment: &str,
-    args: &Run,
+    args: &pixi_cli::run::Args,
+    target: Option<&PixiPlatformName>,
 ) -> miette::Result<Selection> {
     let mut environments = Selection::from([environment.to_string()]);
-    if args.executable {
+    if args.executable || args.task.is_empty() {
         return Ok(environments);
     }
-    let mut pending = vec![(environment.to_string(), args.command[0].clone())];
+    let mut pending = vec![(environment.to_string(), args.task[0].clone())];
     let mut visited = std::collections::BTreeSet::new();
     while let Some((env_name, task_name)) = pending.pop() {
         if !visited.insert((env_name.clone(), task_name.clone())) {
             continue;
         }
         let env = workspace.environment_from_name_or_env_var(Some(env_name.clone()))?;
-        let Ok(task) = env.task(&task_name.into(), env.installed_or_best_declared_platform())
-        else {
+        let Ok(task) = env.task(&task_name.into(), platform(&env, target)) else {
             continue;
         };
-        if let Some(target) = task.default_environment() {
-            environments.insert(target.to_string());
-        }
         if !args.skip_deps {
             for dependency in task.depends_on() {
                 let target = dependency
@@ -73,125 +89,55 @@ fn task_environments(
     }
     Ok(environments)
 }
-use std::{
-    fs,
-    fs::OpenOptions,
-    path::{Path, PathBuf},
-    process::{Command, ExitStatus},
-};
 
-/* -------------------------------------------- CLI -------------------------------------------- */
-
-/// Persistent checkout-local installation subsets for Pixi.
-#[derive(Debug, Parser)]
-#[command(version, about)]
-struct Cli {
-    /// Path to pixi.toml, pyproject.toml or a workspace directory.
-    #[arg(long, short = 'm', global = true)]
-    manifest_path: Option<PathBuf>,
-    /// Named environment (defaults to PIXI_ENVIRONMENT_NAME, then default).
-    #[arg(long, short = 'e', global = true)]
-    environment: Option<String>,
-    /// Pixi executable for activation, task execution and tree rendering.
-    #[arg(long, default_value = "pixi", global = true)]
-    pixi: PathBuf,
-    #[command(flatten)]
-    verbose: Verbosity,
-    #[command(subcommand)]
-    command: SubsetCommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum SubsetCommand {
-    /// Add dependency roots without installing anything.
-    Include(Packages),
-    /// Remove explicit roots; transitive dependencies can still be installed.
-    Exclude(Packages),
-    /// Remove this environment's local override and use workspace defaults.
-    Reset,
-    /// Show explicitly selected roots without installing anything.
-    Show(Output),
-    /// Install the selected closure, optionally pruning the shared prefix.
-    Install(Materialize),
-    /// Install the subset, then run a Pixi task or command.
-    Run(Run),
-    /// Install the subset, then start a Pixi shell.
-    Shell(Materialize),
-    /// Install the subset, then print its activation script.
-    ShellHook(Hook),
-    /// List packages actually installed in the shared prefix.
-    List(Output),
-    /// Show selected roots and their locked dependency trees.
-    Tree,
-}
-
-#[derive(Debug, Args)]
-#[group(required = true, multiple = false)]
-struct Packages {
-    /// Package names declared in this environment.
-    #[arg(num_args = 1..)]
-    packages: Vec<String>,
-    /// Snapshot all declared roots, or empty the selection.
-    #[arg(long)]
-    all: bool,
-}
-
-#[derive(Debug, Args)]
-struct Materialize {
-    /// Remove installed packages outside the selected dependency closure.
-    #[arg(long)]
-    prune: bool,
-}
-
-#[derive(Debug, Args)]
-struct Output {
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct Hook {
-    #[command(flatten)]
-    materialize: Materialize,
-    #[arg(long, short = 's', conflicts_with = "json")]
-    shell: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct Run {
-    #[command(flatten)]
-    materialize: Materialize,
-    #[arg(long, short = 'x')]
-    executable: bool,
-    #[arg(long)]
-    clean_env: bool,
-    #[arg(long)]
-    skip_deps: bool,
-    #[arg(long)]
-    templated: bool,
-    #[arg(long, short = 'n')]
-    dry_run: bool,
-    /// Task/command and arguments; use -- before option-like commands.
-    #[arg(required = true, trailing_var_arg = true)]
-    command: Vec<String>,
-}
-
-fn pixi_command(cli: &Cli, manifest: &Path, environment: &str, operation: &str) -> Command {
-    let mut command = Command::new(&cli.pixi);
+fn child(
+    pixi: &Path,
+    verb: &str,
+    matches: &ArgMatches,
+    manifest: &Path,
+    name: &str,
+    excluded: &[&str],
+) -> Command {
+    let mut command = Command::new(pixi);
     command
-        .arg(operation)
+        .arg(verb)
         .arg("--manifest-path")
         .arg(manifest)
         .arg("--environment")
-        .arg(environment);
+        .arg(name);
+    let mut excluded = excluded.to_vec();
+    excluded.extend(["manifest_path", "workspace", "environment"]);
+    command.args(cli::forward(verb, matches, &excluded));
     command
 }
 
-fn run_child(mut command: Command) -> miette::Result<ExitStatus> {
+fn exit_status(status: ExitStatus) -> ! {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::exit(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+        );
+    }
+    #[cfg(not(unix))]
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+fn run_child(mut command: Command) -> miette::Result<()> {
     tracing::debug!(?command, "running Pixi");
-    command.status().into_diagnostic().wrap_err("starting Pixi")
+    let status = command
+        .status()
+        .into_diagnostic()
+        .wrap_err("starting Pixi")?;
+    exit_status(status)
+}
+fn normalize_python_name(name: &str) -> String {
+    regex::Regex::new("[-_.]+")
+        .expect("constant regex")
+        .replace_all(&name.to_ascii_lowercase(), "-")
+        .into_owned()
 }
 
 #[derive(Debug, Serialize)]
@@ -277,28 +223,93 @@ fn installed(prefix: &Path) -> miette::Result<Vec<Installed>> {
     Ok(packages)
 }
 
-/* -------------------------------------------- MAIN ------------------------------------------- */
-
 #[tokio::main]
 async fn main() -> miette::Result<()> {
-    let cli = Cli::parse();
+    let matches = cli::command().get_matches();
+    let (verb, args) = matches.subcommand().expect("required subcommand");
+    let verbose = args
+        .try_get_one::<u8>("verbose")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(0);
+    let quiet = args
+        .try_get_one::<u8>("quiet")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(0);
+    let level = if quiet > 0 {
+        tracing::level_filters::LevelFilter::OFF
+    } else {
+        match verbose {
+            0 => tracing::level_filters::LevelFilter::ERROR,
+            1 => tracing::level_filters::LevelFilter::WARN,
+            2 => tracing::level_filters::LevelFilter::INFO,
+            3 => tracing::level_filters::LevelFilter::DEBUG,
+            _ => tracing::level_filters::LevelFilter::TRACE,
+        }
+    };
+    let color = cli::value(args, "color").unwrap_or_else(|| "auto".into());
     tracing_subscriber::FmtSubscriber::builder()
-        .with_max_level(cli.verbose)
+        .with_max_level(level)
+        .with_ansi(color == "always" || (color == "auto" && std::io::stderr().is_terminal()))
         .with_writer(std::io::stderr)
         .init();
-    let start = cli
-        .manifest_path
-        .clone()
-        .map(DiscoveryStart::ExplicitManifest)
-        .unwrap_or(DiscoveryStart::CurrentDir);
-    let workspace = WorkspaceLocator::for_cli()
-        .with_search_start(start)
-        .locate()
-        .await?;
-    let environment = workspace.environment_from_name_or_env_var(cli.environment.clone())?;
+    let pixi = PathBuf::from(
+        cli::values(args, "pixi")
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "pixi".into()),
+    );
+    let wrapped = cli::WRAPPED.contains(&verb);
+    // Script commands own their environment and lock policy, independently of
+    // any checkout's subset. Forward their complete native invocation unchanged.
+    if wrapped && cli::value(args, "script").is_some() {
+        let mut command = Command::new(&pixi);
+        command.arg(verb).args(cli::forward(verb, args, &[]));
+        return run_child(command);
+    }
+    if cli::flag(args, "no_lock_file_update") {
+        miette::bail!("--no-lock-file-update is deprecated; use --frozen and --no-install");
+    }
+    let start = if let Some(path) = cli::values(args, "manifest_path").first() {
+        DiscoveryStart::ExplicitManifest(PathBuf::from(path))
+    } else if let Some(name) = cli::value(args, "workspace") {
+        DiscoveryStart::WorkspaceRegistry(name)
+    } else {
+        DiscoveryStart::CurrentDir
+    };
+    let mut locator = WorkspaceLocator::for_cli().with_search_start(start);
+    if wrapped {
+        let source = pixi_config::ConfigSourceCli::from_arg_matches(args).into_diagnostic()?;
+        locator = locator.with_global_config_source(source.source());
+        if ["install", "run", "shell", "shell-hook"].contains(&verb) {
+            locator = locator
+                .with_cli_config(pixi_config::ConfigCli::from_arg_matches(args).into_diagnostic()?);
+        }
+    }
+    let workspace = locator.locate().await?;
+    let target = cli::value(args, "platform")
+        .map(|name| name.parse::<PixiPlatformName>().into_diagnostic())
+        .transpose()?;
+    let target = target
+        .map(|name| {
+            pixi_api::workspace::platforms::resolve_platforms(
+                &(&workspace).workspace_manifest().workspace.platforms,
+                &[name],
+            )
+            .map(|platforms| platforms[0].name().clone())
+        })
+        .transpose()?;
+    let requested_envs: Vec<_> = cli::values(args, "environment")
+        .iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let environment =
+        workspace.environment_from_name_or_env_var(requested_envs.first().cloned())?;
     let name = environment.name().as_str();
-    let declared = declared_packages(&environment);
-    let root = workspace.root();
+    let declared = declared_packages(&environment, target.as_ref());
     let state_path = workspace.pixi_dir().join("subset.toml");
     fs::create_dir_all(workspace.pixi_dir()).into_diagnostic()?;
     let guard = OpenOptions::new()
@@ -310,34 +321,34 @@ async fn main() -> miette::Result<()> {
         .into_diagnostic()?;
     fs2::FileExt::lock_exclusive(&guard).into_diagnostic()?;
     let mut state = State::load(&state_path)?;
-    let defaults = State::load(&root.join("pixi-subset.toml"))?;
-    let fallback = state::canonical(&defaults.selection(name, &declared), &declared);
-    let mut selected = state::canonical(&state.selection(name, &fallback), &declared);
-
-    match &cli.command {
-        SubsetCommand::Include(args) => {
-            if args.all {
-                selected = declared;
-            } else {
-                let requested =
-                    state::canonical(&args.packages.iter().cloned().collect(), &declared);
-                state::validate(&requested, &declared)?;
-                selected.extend(requested);
-            }
-            state
-                .environments
-                .insert(name.into(), state::Environment { packages: selected });
-            state.save(&state_path)?;
-            return Ok(());
-        }
-        SubsetCommand::Exclude(args) => {
-            if args.all {
+    let defaults = State::load(&workspace.root().join("pixi-subset.toml"))?;
+    let selection = |state: &State, env_name: &str, declared: &Selection| {
+        state::canonical(
+            &state.selection(env_name, &defaults.selection(env_name, declared)),
+            declared,
+        )
+    };
+    let mut selected = selection(&state, name, &declared);
+    match verb {
+        "include" | "exclude" => {
+            let requested = state::canonical(
+                &cli::values(args, "packages")
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                &declared,
+            );
+            if verb == "include" {
+                if cli::flag(args, "all") {
+                    selected = declared;
+                } else {
+                    state::validate(&requested, &declared)?;
+                    selected.extend(requested);
+                }
+            } else if cli::flag(args, "all") {
                 selected.clear();
             } else {
-                for package in state::canonical(&args.packages.iter().cloned().collect(), &declared)
-                {
-                    selected.remove(&package);
-                }
+                selected.retain(|name| !requested.contains(name));
             }
             state
                 .environments
@@ -345,159 +356,135 @@ async fn main() -> miette::Result<()> {
             state.save(&state_path)?;
             return Ok(());
         }
-        SubsetCommand::Reset => {
+        "reset" => {
             state.environments.remove(name);
             state.save(&state_path)?;
             return Ok(());
         }
-        SubsetCommand::Show(output) => {
-            if output.json {
+        "show" => {
+            if cli::flag(args, "json") {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&selected).into_diagnostic()?
                 );
             } else {
-                for package in &selected {
+                for package in selected {
                     println!("{package}");
                 }
             }
             return Ok(());
         }
-        SubsetCommand::List(output) => {
-            let packages = installed(&environment.dir())?;
-            if output.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&packages).into_diagnostic()?
-                );
-            } else {
-                for p in packages {
-                    println!("{}\t{}\t{}", p.name, p.version, p.kind);
-                }
-            }
-            return Ok(());
-        }
-        _ => state::validate(&selected, &declared)?,
+        _ => {}
     }
-
-    let manifest = &workspace.workspace.provenance.path;
-    if !matches!(cli.command, SubsetCommand::Tree) {
-        let prune = match &cli.command {
-            SubsetCommand::Install(args) | SubsetCommand::Shell(args) => args.prune,
-            SubsetCommand::Run(args) => args.materialize.prune,
-            SubsetCommand::ShellHook(args) => args.materialize.prune,
-            _ => false,
-        };
-        let environments = if let SubsetCommand::Run(args) = &cli.command {
-            task_environments(&workspace, name, args)?
+    let lock_usage = if cli::flag(args, "locked") && !cli::flag(args, "as_is") {
+        pixi_core::environment::LockFileUsage::Locked
+    } else {
+        pixi_core::environment::LockFileUsage::Frozen
+    };
+    // Check the full resolution before looking at a narrowed installation view.
+    if lock_usage == pixi_core::environment::LockFileUsage::Locked {
+        workspace
+            .update_lock_file(
+                None,
+                pixi_core::UpdateLockFileOptions {
+                    lock_file_usage: lock_usage,
+                    no_install: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    if verb == "list" {
+        return views::list(
+            &pixi,
+            args,
+            &workspace.workspace.provenance.path,
+            name,
+            &environment.dir(),
+            &declared,
+        );
+    }
+    state::validate(&selected, &declared)?;
+    if verb == "tree" {
+        return views::tree(&pixi, args, &workspace, name, &selected, target.as_ref());
+    }
+    let run_args = if verb == "run" {
+        Some(pixi_cli::run::Args::from_arg_matches(args).into_diagnostic()?)
+    } else {
+        None
+    };
+    let no_install = cli::flag(args, "no_install")
+        || cli::flag(args, "as_is")
+        || run_args
+            .as_ref()
+            .is_some_and(|run| run.dry_run || run.task.is_empty());
+    if !no_install {
+        let environments: Selection = if verb == "install" && cli::flag(args, "all") {
+            workspace
+                .environments()
+                .iter()
+                .map(|env| env.name().to_string())
+                .collect()
+        } else if verb == "install" && !requested_envs.is_empty() {
+            requested_envs.into_iter().collect()
+        } else if let Some(run) = &run_args {
+            task_environments(&workspace, name, run, target.as_ref())?
         } else {
             Selection::from([name.to_string()])
         };
-        for environment_name in environments {
-            let env = workspace.environment_from_name_or_env_var(Some(environment_name.clone()))?;
-            let declared = declared_packages(&env);
-            let roots = state::canonical(
-                &state.selection(
-                    &environment_name,
-                    &defaults.selection(&environment_name, &declared),
-                ),
-                &declared,
-            );
-            state::validate(&roots, &declared)?;
-            install::install(&workspace, &environment_name, &roots, prune).await?;
-        }
-    }
-    // Interactive shells must not hold the state lock for their lifetime.
-    drop(guard);
-    let status = match &cli.command {
-        SubsetCommand::Install(_) => return Ok(()),
-        SubsetCommand::Run(args) => {
-            let mut command = pixi_command(&cli, manifest, name, "run");
-            command.arg("--as-is");
-            for (enabled, flag) in [
-                (args.executable, "--executable"),
-                (args.clean_env, "--clean-env"),
-                (args.skip_deps, "--skip-deps"),
-                (args.templated, "--templated"),
-                (args.dry_run, "--dry-run"),
-            ] {
-                if enabled {
-                    command.arg(flag);
-                }
-            }
-            command.arg("--").args(&args.command);
-            run_child(command)?
-        }
-        SubsetCommand::Shell(_) => {
-            let mut command = pixi_command(&cli, manifest, name, "shell");
-            command.arg("--as-is");
-            run_child(command)?
-        }
-        SubsetCommand::ShellHook(args) => {
-            let mut command = pixi_command(&cli, manifest, name, "shell-hook");
-            command.arg("--as-is");
-            if let Some(shell) = &args.shell {
-                command.arg("--shell").arg(shell);
-            }
-            if args.json {
-                command.arg("--json");
-            }
-            run_child(command)?
-        }
-        SubsetCommand::Tree => {
-            if selected.is_empty() {
-                return Ok(());
-            }
-            let regex = format!(
-                "^({})$",
-                selected
-                    .iter()
-                    .map(|s| regex::escape(s))
-                    .collect::<Vec<_>>()
-                    .join("|")
-            );
-            let mut command = pixi_command(&cli, manifest, name, "tree");
-            command.arg("--frozen").arg("--no-install").arg(regex);
-            run_child(command)?
-        }
-        _ => unreachable!(),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::exit(
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
-        );
-    }
-    #[cfg(not(unix))]
-    std::process::exit(status.code().unwrap_or(1));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn package_arguments_are_exclusive_and_required() {
-        for args in [
-            vec!["subset", "include"],
-            vec!["subset", "include", "--all", "planner"],
-            vec!["subset", "exclude"],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err());
-        }
-        assert!(Cli::try_parse_from(["subset", "include", "planner", "perception"]).is_ok());
-        assert!(Cli::try_parse_from(["subset", "exclude", "--all"]).is_ok());
-    }
-    #[test]
-    fn command_options_are_not_consumed_by_wrapper() {
-        let cli =
-            Cli::try_parse_from(["subset", "-e", "dev", "run", "echo", "-e", "hello"]).unwrap();
-        let SubsetCommand::Run(args) = cli.command else {
-            panic!()
+        let options = install::Options {
+            prune: cli::flag(args, "prune"),
+            platform: target.clone(),
+            lock_usage,
+            only: cli::values(args, "only")
+                .iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect(),
+            skip: cli::values(args, "skip")
+                .iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect(),
+            skip_with_deps: cli::values(args, "skip_with_deps")
+                .iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect(),
         };
-        assert_eq!(args.command, ["echo", "-e", "hello"]);
-        assert_eq!(cli.environment.as_deref(), Some("dev"));
+        for env_name in environments {
+            let env = workspace.environment_from_name_or_env_var(Some(env_name.clone()))?;
+            // Native install --all skips incompatible environments on this host.
+            if verb == "install"
+                && cli::flag(args, "all")
+                && target.is_none()
+                && env.best_declared_platform().is_none()
+            {
+                continue;
+            }
+            let declared = declared_packages(&env, target.as_ref());
+            let roots = selection(&state, &env_name, &declared);
+            state::validate(&roots, &declared)?;
+            install::install(&workspace, &env_name, &roots, &options).await?;
+        }
     }
+    drop(guard);
+    if verb == "install" {
+        return Ok(());
+    }
+    // Place the installation guard before the run command's -- boundary.
+    let command = {
+        let mut command = Command::new(&pixi);
+        command
+            .arg(verb)
+            .arg("--as-is")
+            .arg("--manifest-path")
+            .arg(&workspace.workspace.provenance.path)
+            .arg("--environment")
+            .arg(name)
+            .args(cli::forward(
+                verb,
+                args,
+                &["manifest_path", "workspace", "environment", "as_is"],
+            ));
+        command
+    };
+    run_child(command)
 }

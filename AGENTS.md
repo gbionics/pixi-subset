@@ -6,10 +6,10 @@
   Preserve third-party copyrights and licenses. See THIRD_PARTY_NOTICES.md.
 - Keep README.md focused on installing and using the extension. Put architecture,
   implementation constraints, testing instructions and maintenance notes here.
-- Follow Pavel Zwerschke's Rust extension conventions: clap derive,
-  clap-verbosity-flag, miette diagnostics, tracing to stderr, and pinned
-  Pixi/Rattler dependencies. The CLI source is src/main.rs; selection persistence
-  is src/state.rs; installation is src/install.rs.
+- Follow Pavel Zwerschke's Rust extension conventions: clap, native Pixi global
+  options, miette diagnostics, tracing to stderr, and pinned Pixi/Rattler
+  dependencies. CLI composition is in src/cli.rs, orchestration in src/main.rs,
+  selection persistence in src/state.rs and installation in src/install.rs.
 - Keep changes scoped. Do not publish, push or create a repository unless asked.
 
 ## Installation and state invariants
@@ -33,24 +33,22 @@
 
 ## Pixi integration
 
-- Embedded installation and external command forwarding target Pixi v0.84.2.
-  Do not claim support for all upstream options. See docs/cli-compatibility.md.
-- Keep the full lock resolution. Narrow only in-memory runtime references and
-  retain source build/host records. Loading a frozen lock must not rewrite it.
-- Pixi's --only path fingerprints the full conda record view and can reuse an
-  earlier partial install when selection expands. Always narrow the runtime
-  view first. For additive installs, merge installed inventory into that view
-  and protect inventory from updates/removal. Do not simplify this back to an
-  unmodified full lock plus --only.
-- Empty --only means full installation upstream. Handle an empty selection
-  explicitly; with --prune it must empty the package-managed prefix.
-- Upstream PyPI filtering can conservatively retain conditional requirements.
-  Its implicit Python augmentation needs Python to be an explicit traversal
-  root internally so the interpreter's conda dependencies are retained too.
-- The reqwest-middleware shim and version-ranges patch are inherited dependency
-  compatibility requirements. Recheck them when bumping the pinned Pixi version.
-- The state lock serializes extension operations. It does not coordinate every
-  unrelated regular Pixi process; release it before starting interactive children.
+- Embedded APIs and native CLI definitions target Pixi v0.86.0. src/cli.rs
+  composes the six native schemas with management commands; do not reintroduce
+  a manually maintained subset of flags. Preserve aliases, native validation,
+  OsString argument values and the run command's positional boundary.
+- src/views.rs delegates metadata/tree generation, then constrains output to
+  installed inventory / the selected closure, including inverted graphs.
+- Full lock resolution is preserved. Default is frozen; --locked validates the
+  full lock before narrowing. Native script modes are delegated independently.
+- Only install has --only in Pixi 0.86. Guard run/shell activation with --as-is
+  after materialization instead of forwarding unsupported --only flags.
+- The installer fingerprint must describe the actual runtime view: narrow first,
+  then merge/protect installed inventory unless pruning. Never delete the prefix.
+- Empty selection is explicit. Python must be an internal traversal root when
+  needed so its conda dependencies are retained. Preserve source build/host data.
+- Recheck reqwest-middleware and version-ranges patches when bumping Pixi.
+- Release the extension state lock before starting interactive child processes.
 
 ## Build and verification
 
@@ -62,7 +60,7 @@ cargo test --locked
 cargo build --locked
 python tests/smoke.py target/debug/pixi-subset /absolute/path/to/pixi
 python -m unittest discover -s tests -p 'test_*.py'
-python tests/audit_options.py /absolute/path/to/pixi /absolute/path/to/pixi-subset
+python tests/audit_options.py /absolute/path/to/pixi /absolute/path/to/pixi-subset --check tests/fixtures/cli-options-0.86.0.json
 ```
 
 Pixi tasks mirror the usual build/test/lint commands. `pixi run install-as NAME`
@@ -79,9 +77,9 @@ Pixi restoration and byte-for-byte manifest/lockfile preservation.
 Source build/host data is tested with tests/fixtures/source.lock, copied from
 Pixi v0.84.2 examples/pixi-build/recursive-run-dependencies/pixi.lock. Preserve
 its license in tests/fixtures/PIXI_LICENSE. A fixture test does not establish
-that live source builds or live PyPI downloads have been tested. The initial
-implementation passed nine Rust unit tests, Clippy and the offline smoke test
-on Linux; cross-platform CI is supplied, not a claim of an executed CI run.
+that live source builds or live PyPI downloads have been tested. Use the actual
+check results and GitHub Actions status when reporting validation; the presence
+of a workflow alone does not establish that it has passed.
 
 For constrained hosts use an on-disk CARGO_TARGET_DIR, CARGO_BUILD_JOBS=1,
 CARGO_INCREMENTAL=0 and the existing debug=0 profile. Building Pixi core has a
@@ -90,30 +88,30 @@ work around a temporary build resource limit.
 
 ## CLI compatibility maintenance
 
-- tests/audit_options.py compares actual --help output for each corresponding
-  verb and global options. A name match is only syntactic coverage; review
-  behavior and aliases separately, especially list JSON and environment flags.
-- Re-run the audit against the pinned release when CLI definitions change.
-- Document unsupported options honestly. Do not silently accept or discard them.
-  Options that solve/update locks, select scripts instead of a persistent
-  checkout, or redefine roots need explicit subset semantics before support.
-- Preserve run's trailing argument boundary: flags after the command belong to
-  the command, not the extension.
+- Run the audit against Pixi 0.86 and the real extension binary. Every upstream
+  advertised option must be present. Update the inventory when the pinned
+  native schema changes; matching names alone do not prove forwarding semantics.
+- Keep regression tests for aliases, repeated environments, config source/TLS/
+  offline flags, regex positionals, temporary filters, JSON/list fields,
+  inverted trees and dry-run/no-install avoiding materialization.
+- Scripts are a separate native environment, not a way to mutate checkout state.
+- User-facing behavior differences belong in docs/cli-compatibility.md.
 
-## Documentation/install-as update validation (2026-11-26)
+## CI and toolchain
 
-- Rust runtime source was compared against the delivered archive: only project
-  copyright/SPDX comments changed. The full Rust build/test suite was not rerun
-  for this documentation and Python tooling update.
-- `cargo fmt --all --check` passed.
-- Nine install-script tests passed; they copy synthetic executables into
-  temporary directories, never into the user's PATH.
-- Pixi 0.84.2 successfully parsed the task manifest and both install task
-  dependencies through `pixi task list --json`.
-- The option snapshot was generated and checked against the actual upstream
-  executable and a compiled parser-only probe using the verbatim, unchanged
-  extension clap definitions and the locked clap versions. The probe exercises
-  parsing/help only; do not present it as testing package installation.
-- The audit examines 48 distinct advertised long options across six native
-  verbs. Short flags, aliases, hidden deprecated controls, and matching-name
-  behavior differences are reviewed in docs/cli-compatibility.md.
+- All pixi.toml constraints use lower bounds. pixi.lock intentionally records
+  exact resolved versions. Keep both Cargo.lock and pixi.lock up to date.
+- setup-pixi installs/caches/activates the locked environment. Do not separately
+  download Rust via rustup/dtolnay or Python via setup-python. All checks use
+  pixi run. Rustfmt and Clippy are included in the Pixi Rust distribution.
+- Use pkgconf, not the older pkg-config package. Linux's C compiler and CC=cc
+  come from the same environment as Rust to match its glibc sysroot. Cached C
+  objects built with a host compiler may need rebuilding when switching tools.
+- CI's original Linux/macOS smoke failure resolved the bare word pixi with
+  Path.resolve(), yielding a nonexistent workspace/pixi path. Resolve executable
+  names with shutil.which; test both command names and explicit paths.
+- CI's original Windows failure eagerly evaluated Path.home() as the default
+  argument of os.environ.get even when PIXI_HOME was set and the test environment
+  had no home variables. Resolve the default lazily; test with Path.home failing.
+- Source fixture provenance remains Pixi v0.84.2; its format is tested with the
+  upgraded parser. It is not proof of a live source build or PyPI download.

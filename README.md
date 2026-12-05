@@ -5,7 +5,7 @@ same environment prefix as ordinary Pixi commands.
 
 ## Install
 
-Requires Rust 1.100 or newer and Pixi **0.84.2**.
+Requires Rust 1.100 or newer and Pixi **0.86** or newer.
 
 ```sh
 cargo install --path . --locked
@@ -35,7 +35,8 @@ pixi subset shell
 
 Selection commands do not install anything. `install`, `run`, `shell`, and
 `shell-hook` materialize the selected packages and their transitive dependencies.
-They use the existing full lockfile without changing it.
+They use the existing full lockfile without changing it. `--locked` checks that
+it is current; `--frozen` is the default policy.
 
 ```sh
 pixi subset include pytorch
@@ -62,18 +63,37 @@ of the environment.
 | `run [--prune] <COMMAND>...` | Run a task or command after installing the subset. |
 | `shell [--prune]` | Start a shell after installing the subset. |
 | `shell-hook [--prune] [-s SHELL \| --json]` | Print the subset's activation script or environment variables. |
-| `list [--json]` | Show packages actually installed, including retained packages outside the selection. |
-| `tree` | Show the selected packages' locked dependency trees. |
+| `list [OPTIONS] [REGEX]` | Show packages actually installed, including retained packages outside the selection. |
+| `tree [OPTIONS] [REGEX]` | Show the selected packages' locked dependency trees. |
 
-Use `-e/--environment` to select a named environment and
-`-m/--manifest-path` to select a workspace. Run supports `--executable`,
-`--clean-env`, `--skip-deps`, `--templated`, and `--dry-run` before the command.
-Arguments after the command are passed to it unchanged.
+Wrapped commands accept the options, aliases and validation of **Pixi 0.86**.
+Use `-e/--environment` for a named environment, `-m/--manifest-path` for a
+workspace directory or manifest, and `-w/--workspace` for a registered workspace.
+Install also accepts repeated `-e`, `--all`, `--platform`, `--only`, `--skip`,
+and `--skip-with-deps`. Temporary filters do not change your saved selection;
+`--only` must stay within its dependency closure.
 
-**Option coverage is not complete.** See the [Pixi option comparison](docs/cli-compatibility.md)
-for supported flags, missing flags, and behavior differences. In particular,
-platform, configuration, lock/install-control, and list/tree formatting options
-are not all available.
+```sh
+pixi subset run --no-install --clean-env python my_script.py
+pixi subset install -e default -e dev --offline
+pixi subset list --fields name,version --sort-by kind '^python'
+pixi subset tree --invert --json math
+pixi subset shell-hook --shell bash --no-completions
+```
+
+`--no-install`, `--as-is`, and `run --dry-run` skip materialization. A bare
+`run` lists available tasks. Arguments after a run command are passed to it
+unchanged, including option-looking arguments. Logging, configuration,
+activation, prompt, color and progress options are forwarded as well.
+
+Script invocations (`--script`, including experimental script modes) are
+forwarded to Pixi unchanged. They use their own script environments and lock
+policy, independently of the current checkout's subset selection.
+
+See the [command compatibility notes](docs/cli-compatibility.md) for scope and
+output details. List text output is tab-separated; list JSON contains native
+metadata where available, supplemented by actual installed inventory. Tree
+output is restricted to the selected dependency graph, including inverted trees.
 
 ## Workspace defaults
 
@@ -105,9 +125,15 @@ behavior and use the same prefix. Use `pixi subset run` for subsequent
 subset-aware commands, including inside a subset shell.
 
 Binary conda packages, Pixi source packages, and PyPI packages use Pixi's
-installer. PyPI conditional filtering follows Pixi 0.84.2 and may retain extra
+installer. PyPI conditional filtering follows Pixi 0.86 and may retain extra
 conditional dependencies. Avoid simultaneously synchronizing the same prefix
 with ordinary Pixi and subset commands.
+
+## Development environment
+
+The dependency constraints in `pixi.toml` use lower bounds. `pixi.lock` records
+exact versions for reproducible builds. `pkgconf`, Rust, Python and the Linux C
+compiler are provided by the Pixi environment; CI caches and reuses them.
 
 ## License
 

@@ -1,143 +1,57 @@
-# Pixi option compatibility
+# Pixi 0.86 command compatibility
 
-**The corresponding commands do not yet have full option parity.** This audit
-uses **Pixi 0.84.2**, the version embedded in the extension. The documentation
-and install-as update does not change the Rust command behavior or add the
-missing options below.
+The six wrapped verbs reuse Pixi 0.86.0's Rust CLI definitions, including short
+flags, hidden aliases, conflicts, value parsers, and native help. Configuration
+and operational arguments are forwarded without shell interpolation. A
+regression inventory compares every advertised long option on install, run,
+shell, shell-hook, list and tree; it fails if any upstream option is missing.
 
-## What works today
+| Verb | Scope and forwarding |
+| --- | --- |
+| `install` | Apply each environment's selection; support repeated `-e`, `--all`, named/physical platforms, native config, `--only`, `--skip`, `--skip-with-deps`, `--locked` and `--frozen`. |
+| `run` | Materialize all reached task environments, then forward native arguments with `--as-is`; preserve the command's argument boundary. `--no-install`, `--as-is`, `--dry-run`, or no task skip materialization. |
+| `shell` | Materialize, then forward configuration, activation and prompt flags with `--as-is`. Honor no-install controls. |
+| `shell-hook` | As for shell, including shell selection and JSON output. Native shell value validation happens before installation. |
+| `list` | Query native metadata without installing, then restrict to actual installed inventory. Support regex, explicit-only filter, platform, native JSON/alias, sort order and every native field. Metadata from the prefix overrides locked version/build data. |
+| `tree` | Query the native dependency graph without installing, then restrict to the selection's dependency closure. Support regex, inverted trees, platform and JSON. |
 
-| Subset command | Supported upstream controls | Important gaps |
-| --- | --- | --- |
-| `install` | Manifest path, one named environment, help, extension logging | Multiple environments, `--all`, platform, temporary filters, config and lock controls. |
-| `run` | Named environment, manifest path, `--executable`, `--clean-env`, `--skip-deps`, `--templated`, `--dry-run`, help, extension logging | Config/activation controls, platform, scripts, lock/install controls. A command is required. |
-| `shell` | Named environment, manifest path, help, extension logging | Config/activation/prompt and lock/install controls. |
-| `shell-hook` | Named environment, manifest path, `--shell`, `--json`, help, extension logging | Config/activation/prompt and lock/install controls. |
-| `list` | Named environment, manifest path, `--json`, help, extension logging | Regex, sort order, fields, explicit-only filter, platform, scripts, config and lock/install controls. |
-| `tree` | Named environment, manifest path, help, extension logging | Regex, inverted trees, platform, scripts, config and lock/install controls. |
+## Intentional subset behavior
 
-For materializing commands, `--prune` is an extension option. The extension's
-`--pixi` selects the external executable. Neither flag is a native Pixi option.
+- Default lock policy is frozen. `--locked` validates the full workspace before
+  narrowing materialization. Subset operations do not solve/update the workspace
+  manifest or lockfile. Native script invocations are independent and retain
+  their own lock policy.
+- `--only` is an install option in Pixi 0.86, not an option of run or shell.
+  The extension does not forward a nonexistent option to those verbs. It uses
+  Pixi's install filtering in the materialization phase, followed by guarded
+  native operations. The in-memory view preserves source build/host records.
+- Temporary install filters must stay within the saved selection's closure;
+  they never change selection state. `--skip` / `--skip-with-deps` can deliberately
+  produce an incomplete environment, just as their native counterparts can.
+- Installed packages remain by default; `--prune` opts into removal. An empty
+  selection never means upstream's empty `--only` (which would install everything).
+- `--all` on install visits each compatible named environment. This is separate
+  from management's `include --all` / `exclude --all`.
+- Scripts (`--script`, stdin/URL scripts and experimental modes) are delegated
+  unchanged. Their environments belong to the script rather than the checkout's
+  selection; workspace subset state is neither read nor changed for them.
+- Package listings include retained packages outside the saved roots, including
+  installed packages outside the lock. JSON uses native metadata where available
+  and adds actual inventory. Unknown metadata stays absent; text is tab-separated
+  rather than Pixi's aligned/colorized table.
+- Tree JSON retains Pixi's node schema and text uses the same tree relationships.
+  Ancestors outside the selection are removed from inverted views.
+- The deprecated hidden `--no-lock-file-update` is rejected with a deprecation
+  error before materialization, matching the native operation's rejection.
+- `--pixi` and materializing verbs' `--prune` are extension-specific additions.
 
-## Behavioral differences behind matching flag names
+## Keeping coverage current
 
-- `--environment` / `-e`: accepted on all subset commands. Subset install takes
-  one environment, while native install accepts repeated `-e` values.
-- `--verbose` / `-v` and `--quiet` / `-q`: control the extension's tracing. They
-  are not forwarded to child Pixi commands; log levels/defaults are therefore
-  not guaranteed to match Pixi's logging behavior.
-- `list --json`: reports installed metadata with `name`, `version`, and `kind`.
-  Native list reads the locked environment and has a richer JSON schema. Name
-  matching here does not imply interchangeable JSON output.
-- `run --dry-run` / `-n`: forwarded, but subset materialization happens first.
-  This does not provide a no-install preview of a subset operation.
-- `shell-hook --shell` / `-s`: forwarded to Pixi. Supported shell values work;
-  invalid shell values are diagnosed by the child after subset materialization,
-  rather than rejected by the extension's argument parser before installation.
-- Unsupported options after `run <COMMAND>` are command arguments, not Pixi
-  controls. Place supported subset options before the command.
+`tests/audit_options.py` compares actual --help output and verifies there are no
+missing advertised options. `tests/fixtures/cli-options-0.86.0.json` records that
+inventory. Rust tests check native aliases, repeated environments, configuration
+flags and trailing command arguments. The integration test exercises forwarding,
+no-install/dry-run behavior, temporary filters, list options, inverted JSON trees,
+named environments, and selection/materialization invariants.
 
-Installations always use the full workspace lock in frozen mode. This fixed
-policy is **not** support for explicitly spelling `--frozen`, checking
-`--locked`, or skipping installation with `--no-install` / `--as-is`; those
-flags are currently rejected by the subset parser. Using `--as-is` internally
-when delegating run/shell is also different from exposing that option to users.
-
-Likewise, `include --all` and `exclude --all` manage the persistent selection;
-they do not implement native **install** `--all`. Defaults and selections are
-checkout-local, so script operations need an explicit design before support.
-
-## Complete advertised long-option matrix
-
-`yes` means the flag is accepted with the subset scope described in the README.
-`partial` means an important difference above. `no` means it is not advertised
-or accepted as a subset control. `—` means the option is not present on that
-native Pixi verb. This matrix includes inherited global and config options.
-
-| Pixi option | install | run | shell | shell-hook | list | tree |
-| --- | --- | --- | --- | --- | --- | --- |
-| `--all` | no | — | — | — | — | — |
-| `--as-is` | — | no | no | no | — | — |
-| `--auth-file` | no | no | no | no | — | — |
-| `--change-ps1` | — | — | no | no | — | — |
-| `--clean-env` | — | yes | — | — | — | — |
-| `--color` | no | no | no | no | no | no |
-| `--concurrent-downloads` | no | no | no | no | — | — |
-| `--concurrent-solves` | no | no | no | no | — | — |
-| `--config-file` | no | no | no | no | no | no |
-| `--dry-run` | — | partial | — | — | — | — |
-| `--environment` | partial | yes | yes | yes | yes | yes |
-| `--executable` | — | yes | — | — | — | — |
-| `--experimental` | — | no | — | — | — | — |
-| `--explicit` | — | — | — | — | no | — |
-| `--fields` | — | — | — | — | no | — |
-| `--force-activate` | — | no | no | no | — | — |
-| `--frozen` | no | no | no | no | no | no |
-| `--help` | yes | yes | yes | yes | yes | yes |
-| `--invert` | — | — | — | — | — | no |
-| `--json` | — | — | — | yes | partial | — |
-| `--locked` | no | no | no | no | no | no |
-| `--manifest-path` | yes | yes | yes | yes | yes | yes |
-| `--no-completions` | — | no | no | no | — | — |
-| `--no-config` | no | no | no | no | no | no |
-| `--no-hard-links` | no | no | no | no | — | — |
-| `--no-install` | — | no | no | no | no | no |
-| `--no-progress` | no | no | no | no | no | no |
-| `--no-ref-links` | no | no | no | no | — | — |
-| `--no-symbolic-links` | no | no | no | no | — | — |
-| `--offline` | no | no | no | no | — | — |
-| `--only` | no | — | — | — | — | — |
-| `--pinning-strategy` | no | no | no | no | — | — |
-| `--platform` | no | no | — | — | no | no |
-| `--pypi-keyring-provider` | no | no | no | no | — | — |
-| `--quiet` | partial | partial | partial | partial | partial | partial |
-| `--run-post-link-scripts` | no | no | no | no | — | — |
-| `--script` | no | no | — | — | no | no |
-| `--shell` | — | — | — | partial | — | — |
-| `--skip` | no | — | — | — | — | — |
-| `--skip-deps` | — | yes | — | — | — | — |
-| `--skip-with-deps` | no | — | — | — | — | — |
-| `--sort-by` | — | — | — | — | no | — |
-| `--templated` | — | yes | — | — | — | — |
-| `--tls-no-verify` | no | no | no | no | — | — |
-| `--tls-root-certs` | no | no | no | no | — | — |
-| `--use-environment-activation-cache` | no | no | no | no | — | — |
-| `--verbose` | partial | partial | partial | partial | partial | partial |
-| `--workspace` | no | no | no | no | no | no |
-
-## Short flags, aliases, and hidden options
-
-| Native spelling | Applicable verbs | Subset status |
-| --- | --- | --- |
-| `-m` | All | Supported (`--manifest-path`). |
-| `-e` | All | Supported; install is limited to one environment. |
-| `-h` | All | Supported. |
-| `-v`, `-q` | All | Extension logging only, as described above. |
-| `-w` | All | Unsupported (`--workspace`). |
-| `-a` | install | Unsupported (`--all`). |
-| `-p` | install, run, tree | Unsupported (`--platform`); native list offers the long form only. |
-| `-s` | install, run, list, tree | Unsupported (`--script`). |
-| `-s` | shell-hook | Supported (`--shell`), with deferred value validation. |
-| `-x` | run | Supported (`--executable`). |
-| `-n` | run | Accepted (`--dry-run`), with materialization beforehand. |
-| `-x` | list | Unsupported (`--explicit`). |
-| `-i` | tree | Unsupported (`--invert`). |
-| `--json-pretty` | list | Unsupported hidden alias of `--json`. |
-| `--no-lock-file-update` | run, shell, shell-hook, list, tree | Unsupported; upstream also deprecates/rejects using it as an operation. |
-
-Native `run` and subset `run` also differ when no command is supplied: Pixi can
-list tasks, while subset run requires a command. List/tree regex positionals
-are unsupported. These positional differences are not counted as missing flags
-in the JSON inventory.
-
-## Audit sources
-
-The inventory is recorded in `tests/fixtures/cli-options-0.84.2.json` and can be
-regenerated with `tests/audit_options.py`. It compares parser help output;
-matching names alone do not establish semantics. The behavior notes and hidden
-aliases above were reviewed against the Rust implementations, not inferred from
-a name match.
-
-Upstream: [Pixi v0.84.2 command definitions](https://github.com/prefix-dev/pixi/tree/v0.84.2/crates/pixi_cli/src),
-[shared CLI configuration](https://github.com/prefix-dev/pixi/blob/v0.84.2/crates/pixi_cli/src/cli_config.rs),
-and [configuration arguments](https://github.com/prefix-dev/pixi/blob/v0.84.2/crates/pixi_config/src/lib.rs).
+Upstream definitions: [Pixi v0.86.0](https://github.com/prefix-dev/pixi/tree/v0.86.0/crates/pixi_cli/src).

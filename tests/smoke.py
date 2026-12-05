@@ -8,12 +8,19 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 
-binary, pixi = map(lambda p: str(Path(p).resolve()), sys.argv[1:3])
+def executable(value):
+    resolved = shutil.which(value)
+    if resolved is None:
+        raise SystemExit(f"executable not found: {value}")
+    return str(Path(resolved).resolve())
+
+binary, pixi = map(executable, sys.argv[1:3])
 
 with tempfile.TemporaryDirectory(prefix="pixi-subset-test-") as directory:
     root = Path(directory)
@@ -83,13 +90,28 @@ cross = {{ depends-on = [{{ task = "hello", environment = "other" }}] }}
     assert installed() == set(), "selection commands installed packages"
     tree = command("tree")
     assert "planner" in tree and "math" in tree and "gui" not in tree
+    command("install", "--only", "planner")
+    assert installed() == {"planner", "math"}
+    assert json.loads(command("show", "--json")) == ["perception", "planner"]
     command("install")
     assert installed() == {"planner", "perception", "math"}
+    assert command("list", "--fields", "name,version", "--sort-by", "kind", "^planner$").strip() == "planner\t1.0"
+    assert {p["name"] for p in json.loads(command("list", "--json-pretty", "-x"))} == {"planner", "perception"}
+    assert {n["name"] for n in json.loads(command("tree", "--json"))} == {"planner", "perception"}
+    reverse = json.loads(command("tree", "--json", "--invert", "^math$"))
+    assert reverse[0]["name"] == "math"
+    command("install", "--skip", "perception", "--prune")
+    assert installed() == {"planner", "math"}
+    command("install")
     prefix = root / ".pixi" / "envs" / "default"
     user_file = prefix / "user-built-file.txt"
     user_file.write_text("keep me")
     command("include", "gui")
     assert "gui" not in installed(), "include installed packages"
+    assert "subset-task" in command("run", "--no-install", "--offline=false", "--color=never", "--no-progress", "hello")
+    assert "gui" not in installed(), "--no-install changed the prefix"
+    command("run", "--dry-run", "hello")
+    assert "gui" not in installed(), "--dry-run installed the subset"
     assert "subset-task" in command("run", "hello")
     assert installed() == set(graph), installed()
     # Install a package outside the current workspace lock. It must also be
@@ -116,6 +138,10 @@ cross = {{ depends-on = [{{ task = "hello", environment = "other" }}] }}
     assert "subset-task" in command("run", "cross")
     assert {p["name"] for p in json.loads(command("--environment", "other", "list", "--json"))} == {"planner", "math"}
     assert json.loads(command("show", "--json")) == ["planner"]
+    command("install", "-e", "default", "-e", "other", "--only", "planner")
+    command("install", "--all", "--skip-with-deps", "gui")
+    reverse = json.loads(command("tree", "--json", "--invert", "^math$"))
+    assert {n["name"] for n in reverse[0]["required_by"]} == {"planner"}
     command("exclude", "--all")
     command("install")
     assert installed() == {"planner", "math"}, "empty default install pruned packages"

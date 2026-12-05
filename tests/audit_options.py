@@ -48,6 +48,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     report = audit(args.pixi, args.subset)
     if args.check is not None:
+        missing = {verb: data["not_advertised"] for verb, data in report.items() if data["not_advertised"]}
+        if missing:
+            parser.exit(1, f"Missing native CLI options: {missing}\n")
         if report != json.loads(args.check.read_text()):
             parser.exit(1, "CLI option inventory changed; review and update the compatibility audit\n")
         print("CLI option inventory matches")

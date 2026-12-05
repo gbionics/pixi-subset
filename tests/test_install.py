@@ -65,7 +65,8 @@ class InstallTests(unittest.TestCase):
     def test_pixi_home_default_destination(self):
         os.environ["PIXI_HOME"] = str(self.root / "pixi-home")
         self.binary(self.root / "target/release/pixi-subset")
-        self.invoke("pixi-subset")
+        with patch.object(install.Path, "home", side_effect=RuntimeError("home unavailable")):
+            self.invoke("pixi-subset")
         self.assertTrue((self.root / "pixi-home/bin/pixi-subset").is_file())
 
     def test_home_default_destination(self):

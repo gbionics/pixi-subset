@@ -33,7 +33,8 @@ def main(argv=None) -> None:
     if build_target := os.environ.get("CARGO_BUILD_TARGET"):
         target /= build_target
     source = target / ("debug" if args.debug else "release") / executable_name("pixi-subset")
-    destination_dir = args.dest if args.dest is not None else Path(os.environ.get("PIXI_HOME", str(Path.home() / ".pixi"))) / "bin"
+    pixi_home = os.environ.get("PIXI_HOME")
+    destination_dir = args.dest if args.dest is not None else (Path(pixi_home) if pixi_home else Path.home() / ".pixi") / "bin"
     destination = destination_dir.expanduser() / executable_name(args.name)
     if not source.is_file():
         parser.error(f"built executable not found: {source}; run the matching build task first")

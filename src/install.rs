@@ -144,6 +144,17 @@ pub fn narrow(
     roots: &Selection,
     base: &Path,
 ) -> miette::Result<LockFile> {
+    let filter = InstallFilter::new().target_packages(roots.iter().cloned().collect::<Vec<_>>());
+    narrow_filtered(lock, name, platform_name, &filter, base)
+}
+
+fn narrow_filtered(
+    lock: &LockFile,
+    name: &str,
+    platform_name: &str,
+    filter: &InstallFilter,
+    base: &Path,
+) -> miette::Result<LockFile> {
     let environment = lock.environment(name).ok_or_else(|| {
         miette::miette!("environment {name} missing from lock file; run `pixi lock`")
     })?;
@@ -157,17 +168,20 @@ pub fn narrow(
         })?
         .collect();
     // Upstream treats empty --only as full installation, so handle it explicitly.
-    let retained: BTreeSet<_> = if roots.is_empty() {
+    let retained: BTreeSet<_> = if filter.target_packages.is_empty() {
         BTreeSet::new()
     } else {
-        let roots: Vec<_> = roots.iter().cloned().collect();
-        InstallSubset::new(&[], &[], &roots)
-            .filter(Some(packages.iter().copied()))
-            .into_diagnostic()?
-            .install
-            .into_iter()
-            .map(selector)
-            .collect()
+        InstallSubset::new(
+            &filter.skip_with_deps,
+            &filter.skip_direct,
+            &filter.target_packages,
+        )
+        .filter(Some(packages.iter().copied()))
+        .into_diagnostic()?
+        .install
+        .into_iter()
+        .map(selector)
+        .collect()
     };
     let mut document: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&lock.render_to_string().into_diagnostic()?).into_diagnostic()?;
@@ -183,12 +197,23 @@ pub fn narrow(
     LockFile::from_str_with_base_directory(&rendered, Some(base)).into_diagnostic()
 }
 
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub prune: bool,
+    pub platform: Option<pixi_manifest::PixiPlatformName>,
+    pub lock_usage: LockFileUsage,
+    pub only: Vec<String>,
+    pub skip: Vec<String>,
+    pub skip_with_deps: Vec<String>,
+}
+
 pub async fn install(
     workspace: &Workspace,
     environment_name: &str,
     roots: &Selection,
-    prune: bool,
+    options: &Options,
 ) -> miette::Result<()> {
+    let prune = options.prune;
     tracing::debug!(environment_name, ?roots, prune, "materializing subset");
     let environment =
         workspace.environment_from_name_or_env_var(Some(environment_name.to_string()))?;
@@ -203,20 +228,21 @@ pub async fn install(
         .update_lock_file(
             None,
             UpdateLockFileOptions {
-                lock_file_usage: LockFileUsage::Frozen,
+                lock_file_usage: options.lock_usage,
                 no_install: true,
                 ..Default::default()
             },
         )
         .await?;
-    workspace
-        .refresh_locked_environment_host(&environment, &data.lock_file)
+    data.set_explicit_target_platform(options.platform.clone());
+    let selection = data
+        .resolve_platform(
+            &environment,
+            pixi_core::workspace::platform_selection::PrefixPolicy::Replace,
+            UpdateMode::Revalidate,
+        )
         .await?;
-    let platform = environment
-        .installed_or_best_declared_platform()
-        .ok_or_else(|| {
-            miette::miette!("no compatible platform for environment {environment_name}")
-        })?;
+    let platform = selection.platform();
     let locked_platform = resolve_lock_platform_for(&data.lock_file, platform)
         .ok_or_else(|| miette::miette!("no locked platform matches {}", platform.name()))?;
     let platform_name = locked_platform.name().to_string();
@@ -243,11 +269,45 @@ pub async fn install(
     // Always narrow runtime references before creating the prefix. Pixi's
     // installer fingerprint covers the unfiltered conda records, so --only
     // against a full view can incorrectly reuse a previous partial install.
-    data.lock_file = narrow(
+    let subset = narrow(
         &data.lock_file,
         environment_name,
         &platform_name,
         &targets,
+        workspace.root(),
+    )?;
+    let allowed: Selection = subset
+        .environment(environment_name)
+        .unwrap()
+        .packages(subset.platform(&platform_name).unwrap())
+        .into_iter()
+        .flatten()
+        .map(|p| p.name().to_string())
+        .collect();
+    let only: Selection = options.only.iter().cloned().collect();
+    if !only.is_subset(&allowed) {
+        miette::bail!("--only must stay within the selected subset and its dependencies");
+    }
+    if !only.is_empty() {
+        targets = only;
+        let roots: Vec<_> = targets.iter().cloned().collect();
+        let e = data.lock_file.environment(environment_name).unwrap();
+        let closure = InstallSubset::new(&[], &[], &roots)
+            .filter(e.packages(data.lock_file.platform(&platform_name).unwrap()))
+            .into_diagnostic()?;
+        if closure.install.iter().any(|p| p.as_pypi().is_some()) {
+            targets.insert("python".into());
+        }
+    }
+    let requested = InstallFilter::new()
+        .target_packages(targets.into_iter().collect::<Vec<_>>())
+        .skip_direct(options.skip.clone())
+        .skip_with_deps(options.skip_with_deps.clone());
+    data.lock_file = narrow_filtered(
+        &data.lock_file,
+        environment_name,
+        &platform_name,
+        &requested,
         workspace.root(),
     )?;
     let filter = if prune {
@@ -268,6 +328,7 @@ pub async fn install(
     };
     data.prefix(
         &environment,
+        &selection,
         UpdateMode::Revalidate,
         &ReinstallPackages::default(),
         &filter,
