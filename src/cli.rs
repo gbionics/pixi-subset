@@ -227,6 +227,97 @@ mod tests {
         }
     }
     #[test]
+    fn forwarding_round_trips_native_values_for_every_verb() {
+        let invocations = [
+            vec![
+                "install",
+                "-e",
+                "default",
+                "-e",
+                "dev",
+                "--only",
+                "a",
+                "--only",
+                "b",
+                "--skip",
+                "c",
+                "--offline=false",
+                "--tls-no-verify",
+                "--no-hard-links",
+            ],
+            vec![
+                "run",
+                "--clean-env",
+                "--skip-deps",
+                "--templated",
+                "--executable",
+                "-vv",
+                "--color=never",
+                "echo",
+                "two words",
+                "--only",
+                "-e",
+            ],
+            vec![
+                "shell",
+                "--change-ps1=false",
+                "--no-completions",
+                "--force-activate",
+            ],
+            vec![
+                "shell-hook",
+                "--shell",
+                "bash",
+                "--use-environment-activation-cache",
+            ],
+            vec![
+                "list",
+                "--fields",
+                "name,version,build",
+                "--sort-by",
+                "size",
+                "-x",
+                "a.*",
+            ],
+            vec!["tree", "--json", "--invert", "a.*"],
+        ];
+        for invocation in invocations {
+            let verb = invocation[0];
+            let parsed = command()
+                .try_get_matches_from(std::iter::once("subset").chain(invocation))
+                .unwrap();
+            let (_, args) = parsed.subcommand().unwrap();
+            let forwarded = forward(verb, args, &[]);
+            let mut definition = pixi_cli::Args::command();
+            definition.build();
+            let native = definition
+                .clone()
+                .try_get_matches_from(
+                    [OsString::from("pixi"), OsString::from(verb)]
+                        .into_iter()
+                        .chain(forwarded),
+                )
+                .unwrap();
+            let (_, native_args) = native.subcommand().unwrap();
+            for id in args.ids() {
+                let id = id.as_str();
+                let is_argument = definition
+                    .find_subcommand(verb)
+                    .unwrap()
+                    .get_arguments()
+                    .chain(definition.get_arguments())
+                    .any(|arg| arg.get_id() == id);
+                if is_argument
+                    && args.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+                    && native_args.try_contains_id(id).unwrap_or(false)
+                {
+                    assert_eq!(values(args, id), values(native_args, id), "{verb}: {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selection_args_remain_exclusive() {
         assert!(
             command()

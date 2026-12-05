@@ -18,8 +18,11 @@ toml = "0.9"
 tempfile = "3"
 fs2 = "0.4"
 regex = "1"
+console = "0.16"
+indicatif = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 pixi_cli = { git = "https://github.com/prefix-dev/pixi", tag = "v0.86.0", features = ["rustls"] }
+pixi_progress = { git = "https://github.com/prefix-dev/pixi", tag = "v0.86.0" }
 pixi_config = { git = "https://github.com/prefix-dev/pixi", tag = "v0.86.0" }
 pixi_api = { git = "https://github.com/prefix-dev/pixi", tag = "v0.86.0" }
 pixi_core = { git = "https://github.com/prefix-dev/pixi", tag = "v0.86.0" }

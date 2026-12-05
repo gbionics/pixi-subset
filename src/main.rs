@@ -250,10 +250,32 @@ async fn main() -> miette::Result<()> {
             _ => tracing::level_filters::LevelFilter::TRACE,
         }
     };
-    let color = cli::value(args, "color").unwrap_or_else(|| "auto".into());
+    let color = if std::env::var_os("FORCE_COLOR").is_some() {
+        "always".into()
+    } else if std::env::var_os("NO_COLOR").is_some() {
+        "never".into()
+    } else {
+        cli::value(args, "color").unwrap_or_else(|| "auto".into())
+    };
+    if color != "auto" {
+        console::set_colors_enabled(color == "always");
+        console::set_colors_enabled_stderr(color == "always");
+    }
+    let use_colors = console::colors_enabled_stderr();
+    miette::set_hook(Box::new(move |_| {
+        Box::new(
+            miette::MietteHandlerOpts::default()
+                .color(use_colors)
+                .build(),
+        )
+    }))?;
+    if cli::flag(args, "no_progress") || !std::io::stderr().is_terminal() {
+        pixi_progress::global_multi_progress()
+            .set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
     tracing_subscriber::FmtSubscriber::builder()
         .with_max_level(level)
-        .with_ansi(color == "always" || (color == "auto" && std::io::stderr().is_terminal()))
+        .with_ansi(use_colors)
         .with_writer(std::io::stderr)
         .init();
     let pixi = PathBuf::from(

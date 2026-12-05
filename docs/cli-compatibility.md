@@ -43,6 +43,8 @@ shell, shell-hook, list and tree; it fails if any upstream option is missing.
   Ancestors outside the selection are removed from inverted views.
 - The deprecated hidden `--no-lock-file-update` is rejected with a deprecation
   error before materialization, matching the native operation's rejection.
+- `--no-progress` also hides embedded installer progress; `--color` controls
+  embedded diagnostics and tracing, respecting `NO_COLOR` / `FORCE_COLOR`.
 - `--pixi` and materializing verbs' `--prune` are extension-specific additions.
 
 ## Keeping coverage current
