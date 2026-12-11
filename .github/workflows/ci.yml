@@ -1,0 +1,56 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+# A pull request from a branch of this repository also triggers a push run;
+# keep only the newest run per branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Environments of pixi.toml pinning the native Pixi under test.
+        environment: [pixi085, pixi086]
+    name: ${{ matrix.os }} / ${{ matrix.environment }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.11.2
+        with:
+          # Driver only: the tests use the pixi of the selected environment.
+          pixi-version: v0.86.0
+          environments: ${{ matrix.environment }}
+          activate-environment: ${{ matrix.environment }}
+          locked: true
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pixi-${{ matrix.environment }}-${{ hashFiles('pixi.lock') }}
+      - run: pixi run --frozen -e ${{ matrix.environment }} fmt
+      - run: pixi run --frozen -e ${{ matrix.environment }} lint
+      - run: pixi run --frozen -e ${{ matrix.environment }} test
+      - run: pixi run --frozen -e ${{ matrix.environment }} build-debug
+      - run: pixi run --frozen -e ${{ matrix.environment }} test-scripts
+      - run: pixi run --frozen -e ${{ matrix.environment }} smoke
+      - run: pixi run --frozen -e ${{ matrix.environment }} audit-options
+      - run: pixi run --frozen -e ${{ matrix.environment }} probe-pixi
+  # Reports how the newest Pixi release behaves. It never blocks CI: probe-pixi
+  # records observations, not required bugs.
+  latest-pixi-probe:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.11.2
+        with:
+          pixi-version: latest
+          locked: true
+          cache: true
+      # Probe the runner's latest pixi, not the pinned one of the environment.
+      - run: pixi run --frozen python tests/pixi_cli_probe.py "$(which pixi)"

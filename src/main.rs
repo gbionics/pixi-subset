@@ -1,0 +1,351 @@
+// Copyright (c) 2026 Generative Bionics S.R.L.
+// SPDX-License-Identifier: BSD-3-Clause
+mod cli;
+mod locked;
+mod operations;
+mod pixi;
+mod state;
+mod views;
+
+use clap::{Args, Parser, Subcommand};
+use miette::IntoDiagnostic;
+use state::{Selection, State};
+use std::{
+    ffi::OsString,
+    fs::{self, OpenOptions},
+};
+
+fn normalize_python_name(name: &str) -> String {
+    let mut result = String::new();
+    for c in name.to_ascii_lowercase().chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !result.ends_with('-') {
+                result.push('-');
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+#[derive(Parser)]
+struct Management {
+    #[arg(long, short = 'm', global = true, conflicts_with = "workspace")]
+    manifest_path: Option<OsString>,
+    #[arg(long, short = 'w', global = true)]
+    workspace: Option<OsString>,
+    #[arg(long, short = 'e', global = true)]
+    environment: Option<String>,
+    #[arg(long, global = true)]
+    config_file: Option<OsString>,
+    #[arg(long, global = true)]
+    no_config: bool,
+    /// Accepted like the native global option; these commands print no color.
+    #[arg(long, global = true)]
+    color: Option<String>,
+    #[command(subcommand)]
+    command: SelectionCommand,
+}
+#[derive(Subcommand)]
+enum SelectionCommand {
+    Insert(Packages),
+    Exclude(Packages),
+    Reset,
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+}
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct Packages {
+    #[arg(num_args=1..)]
+    packages: Vec<String>,
+    #[arg(long)]
+    all: bool,
+}
+
+fn main() -> miette::Result<()> {
+    let Some(invocation) = cli::Invocation::parse(std::env::args_os().skip(1))? else {
+        return Ok(());
+    };
+    if invocation.verb == "doctor" {
+        return doctor(invocation);
+    }
+    if cli::MANAGEMENT.contains(&invocation.verb.as_str()) {
+        return manage(invocation);
+    }
+    let native = pixi::help(&invocation.pixi, &invocation.verb)?;
+    let materializes =
+        ["install", "run", "shell", "shell-hook"].contains(&invocation.verb.as_str());
+    let scan = native.scan(&invocation.args, invocation.verb == "run", materializes)?;
+    if ["list", "tree"].contains(&invocation.verb.as_str()) && (scan.has("help") || scan.has("h")) {
+        return views::help(&invocation);
+    }
+    if scan.has("help") || scan.has("h") || scan.has("script") {
+        return pixi::run(pixi::child(
+            &invocation.pixi,
+            &invocation.verb,
+            &invocation.args,
+        ));
+    }
+    let no_install = ["run", "shell", "shell-hook"].contains(&invocation.verb.as_str())
+        && (scan.has("no-install")
+            || env_flag("PIXI_NO_INSTALL")
+            || scan.has("as-is")
+            || (invocation.verb == "run" && (scan.has("dry-run") || scan.positionals.is_empty())));
+    if no_install {
+        if scan.prune {
+            miette::bail!("--prune cannot be combined with a non-installing operation");
+        }
+        let mut forwarded = Vec::new();
+        if !scan.has("as-is") && !scan.has("no-install") {
+            forwarded.push("--no-install".into());
+        }
+        if !scan.has("frozen")
+            && !scan.has("locked")
+            && !env_flag("PIXI_FROZEN")
+            && !env_flag("PIXI_LOCKED")
+        {
+            forwarded.push("--frozen".into());
+        }
+        forwarded.extend(scan.args);
+        return pixi::run(pixi::child(&invocation.pixi, &invocation.verb, &forwarded));
+    }
+    let workspace = pixi::Workspace::discover(&invocation.pixi, &scan.discovery())?;
+    let name = operations::environment_name(&scan, &workspace);
+    let directory = workspace.root()?.join(".pixi");
+    fs::create_dir_all(&directory).into_diagnostic()?;
+    let guard = state_lock(&directory)?;
+    let state = State::load(&directory.join("subset.toml"))?;
+    let defaults = State::defaults(workspace.manifest()?)?;
+    drop(guard);
+    if invocation.verb == "list" {
+        operations::validate_locked(&invocation, &scan, &workspace, &name)?;
+        let (graph, roots) = operations::selected(
+            &workspace,
+            &state,
+            &defaults,
+            &name,
+            &scan,
+            &invocation.pixi,
+        )?;
+        return views::list(
+            &invocation,
+            &scan,
+            &native,
+            &workspace,
+            &name,
+            &graph,
+            &roots,
+        );
+    }
+    if invocation.verb == "tree" {
+        operations::validate_locked(&invocation, &scan, &workspace, &name)?;
+        let (graph, roots) = operations::selected(
+            &workspace,
+            &state,
+            &defaults,
+            &name,
+            &scan,
+            &invocation.pixi,
+        )?;
+        return views::tree(
+            &invocation,
+            &scan,
+            &native,
+            &workspace,
+            &name,
+            &graph,
+            &roots,
+        );
+    }
+    operations::materialize(&invocation, &scan, &workspace, &state, &defaults)
+}
+
+/// PIXI_NO_INSTALL/PIXI_FROZEN/PIXI_LOCKED are plain clap flags in Pixi: only
+/// `true` sets them, and native Pixi itself rejects values such as `1`.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| is_true(&value))
+}
+
+fn is_true(value: &str) -> bool {
+    value == "true"
+}
+
+fn state_lock(directory: &std::path::Path) -> miette::Result<std::fs::File> {
+    let guard = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join("subset.lock"))
+        .into_diagnostic()?;
+    fs2::FileExt::lock_exclusive(&guard).into_diagnostic()?;
+    Ok(guard)
+}
+
+fn manage(invocation: cli::Invocation) -> miette::Result<()> {
+    let parsed = Management::parse_from(
+        std::iter::once(OsString::from("pixi-subset"))
+            .chain(std::iter::once(invocation.verb.into()))
+            .chain(invocation.args),
+    );
+    let mut discovery = Vec::new();
+    for (flag, value) in [
+        ("--manifest-path", parsed.manifest_path),
+        ("--workspace", parsed.workspace),
+        ("--config-file", parsed.config_file),
+    ] {
+        if let Some(value) = value {
+            discovery.extend([flag.into(), value]);
+        }
+    }
+    if parsed.no_config {
+        discovery.push("--no-config".into());
+    }
+    let workspace = pixi::Workspace::discover(&invocation.pixi, &discovery)?;
+    let name = parsed
+        .environment
+        .unwrap_or_else(|| workspace.default_environment());
+    let declared = workspace.environment(&name)?.declared();
+    let directory = workspace.root()?.join(".pixi");
+    fs::create_dir_all(&directory).into_diagnostic()?;
+    let _guard = state_lock(&directory)?;
+    let path = directory.join("subset.toml");
+    let mut state = State::load(&path)?;
+    let defaults = State::defaults(workspace.manifest()?)?;
+    // Transitive dependencies can be in the subset too; they are only known
+    // from the lock file. Without a readable lock, fall back to declared names
+    // and do not judge the default subset.
+    let environment = workspace.environment(&name)?;
+    let locked = environment.platform(None).ok().and_then(|platform| {
+        locked::Graph::load(
+            &workspace.root().ok()?.join("pixi.lock"),
+            &name,
+            &platform.name,
+        )
+        .ok()
+    });
+    let available: Selection = match &locked {
+        Some(graph) => declared.union(&graph.names()).cloned().collect(),
+        None => declared
+            .iter()
+            .chain(
+                defaults
+                    .environments
+                    .get(&name)
+                    .iter()
+                    .flat_map(|e| &e.packages),
+            )
+            .cloned()
+            .collect(),
+    };
+    let (mut selected, skipped) = state::resolve(&state, &defaults, &name, &declared, &available);
+    state::warn_skipped(&skipped, &name);
+    match parsed.command {
+        SelectionCommand::Show { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&selected).into_diagnostic()?
+                );
+            } else {
+                for package in selected {
+                    println!("{package}");
+                }
+            }
+            return Ok(());
+        }
+        SelectionCommand::Reset => {
+            state.environments.remove(&name);
+        }
+        SelectionCommand::Insert(packages) => {
+            if packages.all {
+                selected = declared;
+            } else {
+                let requested = state::canonical(
+                    &packages.packages.into_iter().collect::<Selection>(),
+                    &available,
+                );
+                state::validate(&requested, &available)?;
+                selected.extend(requested);
+            }
+            state
+                .environments
+                .insert(name, state::Environment { packages: selected });
+        }
+        SelectionCommand::Exclude(packages) => {
+            if packages.all {
+                selected.clear();
+            } else {
+                let requested = state::canonical(
+                    &packages.packages.into_iter().collect::<Selection>(),
+                    &available,
+                );
+                selected.retain(|name| !requested.contains(name));
+            }
+            state
+                .environments
+                .insert(name, state::Environment { packages: selected });
+        }
+    }
+    state.save(&path)
+}
+
+fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
+    // `--color VALUE` before the subcommand arrives here; doctor has no colors.
+    let mut args = invocation.args.clone();
+    if let Some(index) = args.iter().position(|arg| arg == "--color") {
+        args.drain(index..(index + 2).min(args.len()));
+    }
+    args.retain(|arg| !arg.to_string_lossy().starts_with("--color="));
+    let json = args == [OsString::from("--json")];
+    if !json && !args.is_empty() {
+        miette::bail!("usage: pixi subset [--pixi PATH] doctor [--json]");
+    }
+    let help = pixi::help(&invocation.pixi, "install")?;
+    let report = serde_json::json!({
+        "lockfile": "published Rattler crates",
+        "installation": "external pixi install --only; the environment is not inspected before or after",
+        "install_only": help.supports("only"),
+        "prune": help.supports("prune"),
+        "no_prune": help.supports("no-prune"),
+        "source_and_pypi_installation": "delegated to Pixi; not verified by pixi-subset",
+        "workarounds": ["conda-meta/.pixi-environment-fingerprint is deleted before and after native install so a changed --only selection is installed (prefix-dev/pixi#7561)"],
+        "limitations": ["installed packages absent from the lock can be removed by native installation; this is not checked", "the result of native installation is not verified; source rebuild freshness stays with Pixi", "complex/templated task planning is rejected when it cannot be resolved from native JSON"]
+    });
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).into_diagnostic()?
+        );
+    } else {
+        println!("Lockfile: released Rattler crates; install: external Pixi --only.");
+        println!(
+            "Native --only: {}; --prune: {}; --no-prune: {}",
+            help.supports("only"),
+            help.supports("prune"),
+            help.supports("no-prune")
+        );
+        println!(
+            "Source builds and PyPI stay with Pixi. The environment fingerprint is reset around each install (prefix-dev/pixi#7561); the environment is not inspected before or after installing. See agent-docs/pixi-cli-gaps.md and `pixi run probe-pixi`."
+        );
+    }
+    if !help.supports("only") {
+        miette::bail!("installed Pixi lacks install --only");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn environment_flags_follow_native_bool_parsing() {
+        assert!(super::is_true("true"));
+        for value in ["", "0", "1", "false", "TRUE", "yes"] {
+            assert!(!super::is_true(value), "{value}");
+        }
+    }
+}
