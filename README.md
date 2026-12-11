@@ -1,149 +1,95 @@
 # pixi-subset
 
-Choose packages to work with in a Pixi workspace, keeping your selection local
-to the checkout and using the normal environment prefix.
+A [Pixi](https://pixi.sh) extension to install and use only a subset of the
+packages of an environment.
 
-Installation always runs your installed **`pixi install --only`**. Published
-Rattler crates read the lockfile and installed Conda inventory; no Pixi Rust
-crates or separate installer are embedded. Source builds and PyPI installation
-stay with Pixi.
-
-## Current limitations
-
-Pixi **0.86** is the tested baseline. Fresh subsets, inventory listing, dependency
-trees and selection management work. Its selective installer has limitations:
-
-- Changing `--only` can return success without installing the new selection.
-  The wrapper verifies the prefix and stops before starting your command/shell
-  when requested packages are missing or have the wrong locked version.
-- Packages absent from the current lock can be removed by native installation.
-  The wrapper refuses such calls before installation unless native retention
-  controls are available. An empty additive selection is a no-op.
-- `--prune` requires a native pruning option. Pixi 0.86 lacks it, so pruning is
-  explicitly rejected; the wrapper does not delete files itself.
-
-Run `pixi subset doctor [--json]` to inspect native capabilities. The
-[upstream gap report](docs/pixi-cli-gaps.md) contains exact observations and a
-runnable reproduction. These checks detect limitations; they do not fix Pixi's
-installer cache or promise that source builds are fresh.
-
-## Install
-
-Use Rust 1.100 or newer, or build through the supplied Pixi environment:
+In a large workspace you often need only some of the packages of an environment.
+`pixi install --only` can install them, but the next `pixi run` or `pixi shell`
+installs everything again. `pixi subset` remembers your choice instead:
 
 ```sh
-cargo install --path . --locked
-# Alternatively, choose an executable name and optional destination:
-pixi run install-as pixi-subset
-pixi run install-as pixi-subset --dest /path/to/bin
-pixi run install-debug-as pixi-subset-dev
-```
-
-The default destination is `$PIXI_HOME/bin`, or `~/.pixi/bin` if unset. Keep a
-binary named `pixi-subset` on PATH to use `pixi subset`. To choose the underlying
-executable, put `--pixi PATH` before the subcommand or set `PIXI_SUBSET_PIXI`.
-
-## Choose and install packages
-
-```sh
-pixi lock
-pixi subset exclude --all
-pixi subset include yarp idyntree pinocchio
-pixi subset show
-pixi subset install
+pixi subset exclude --all            # start from an empty subset
+pixi subset insert planner gui      # choose the packages you work with
+pixi subset install                 # install them and their dependencies
+pixi subset run test                # run and shell keep using the subset
 pixi subset shell
 ```
 
-Selection commands do not install packages, solve dependencies or modify your
-manifest/lockfile. Installation includes the packages you explicitly selected
-and all the dependencies they need.
+The lock file still covers the whole workspace. The subset only decides which
+of the already locked packages are installed, in the usual environment location.
+Plain `pixi install`, `pixi run` and `pixi shell` are unchanged and keep
+installing the whole environment.
 
-For example, if you select `planner` and `perception`, and both require `math`:
+## The subset of an environment
 
-- `pixi subset show` lists `planner` and `perception`.
-- `pixi subset install` also includes `math` automatically. You do not need to
-  select `math` yourself.
+Each environment has a subset: the packages you selected. Any package of the
+environment can be selected, including dependencies that `pixi.toml` does not
+list explicitly. Installing a subset
+also installs every dependency those packages need. Excluding a package from the
+subset therefore does not uninstall it if another selected package needs it.
 
-Excluding a package only removes it from your explicit selection. It can still
-be installed if another selected package needs it. For example, excluding
-`planner` still leaves `math` required by `perception`.
+The subset is resolved in this order:
 
-Installed packages are retained by default, subject to the checked native limits
-above. If a changed selection hits Pixi's cache bug, the operation reports an
-error; it does not silently proceed with an incomplete environment.
+1. **Current subset**: your local choice, saved in `.pixi/subset.toml`. It is
+   specific to the checkout and the environment, persists across commands and is
+   not committed.
+2. **Default subset**: the selection recommended by the workspace, committed in
+   the workspace manifest (`pixi.toml`, or `pyproject.toml`):
+
+   ```toml
+   [tool.pixi-subset.environments.dev]
+   default-subset-packages = ["core", "math", "planner"]
+   ```
+
+   Names that are not part of the environment on the current platform are
+   skipped with a warning, so the same list can be shared across platforms.
+
+3. Otherwise, all the packages declared for the environment.
+
+Installing never changes the subset; only `insert`, `exclude` and `reset` do.
+
+## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `include <PACKAGES>...` / `include --all` | Include named packages or select all currently declared packages. |
-| `exclude <PACKAGES>...` / `exclude --all` | Remove packages from your selection or select nothing. |
-| `reset` | Restore the workspace-defined default selection. |
-| `show [--json]` | Display explicitly selected packages. |
-| `install [--prune]` | Delegate selective installation and verify its result. |
-| `run <COMMAND>...` | Prepare reached environments, verify, then run with native installation disabled. |
-| `shell` / `shell-hook` | Prepare and verify the subset, then delegate activation. |
-| `list [OPTIONS] [REGEX]` | List actual installed Conda and Python distribution metadata. |
-| `tree [OPTIONS] [REGEX]` | Display the selected dependency graph, including inverted/JSON views. |
-| `doctor [--json]` | Explain available native controls and remaining limitations. |
+| `pixi subset insert <PACKAGES>...` | Insert packages into the current subset. `--all` selects every package. |
+| `pixi subset exclude <PACKAGES>...` | Exclude packages from the current subset. `--all` empties it. |
+| `pixi subset reset` | Drop the current subset and go back to the default subset. |
+| `pixi subset show` | Show the packages explicitly selected in the subset. |
+| `pixi subset list` | List the subset packages and all their dependencies, as locked, whether or not they are installed. |
+| `pixi subset install` | Install the subset. |
+| `pixi subset run`, `shell`, `shell-hook` | Install the subset, then behave like the Pixi command. |
+| `pixi subset tree` | Show the dependency tree of the subset. |
+| `pixi subset doctor` | Report what the installed Pixi supports. |
 
-Use `-m/--manifest-path`, `-w/--workspace`, and `-e/--environment` to select a
-workspace or environment. Native help comes from the installed executable. Put
-native options after the wrapped subcommand. Arguments after a run command are
-preserved, including an argument literally named `--prune`.
+Use `-e/--environment` to choose the environment. The commands shared with Pixi
+accept the same arguments as the Pixi command, written after the command name.
+
+To see which Pixi commands are run on your behalf, set `PIXI_SUBSET_TRACE=1`:
+each command is printed to stderr before it is executed.
+
+## Install
 
 ```sh
-pixi subset install -e default -e dev
-pixi subset install --only planner --skip optional-package
-pixi subset run --no-install --clean-env python my_script.py
-pixi subset shell-hook --shell bash --no-completions
-pixi subset list --fields name,version --sort-by kind '^python'
-pixi subset tree --invert --json math
+pixi run install-as pixi-subset
 ```
 
-Temporary `--only` selections must be among the packages you selected or their
-dependencies. Repeated `-e` and install's `--all` use each environment's own
-selection. Static task dependencies across environments are planned using native
-JSON; ambiguous,
-templated or otherwise unresolvable task plans fail before installation.
+This places `pixi-subset` in `$PIXI_HOME/bin` (`~/.pixi/bin` by default), where
+Pixi finds it as `pixi subset`.
 
-`--no-install`, `--as-is`, `run --dry-run` and bare `run` bypass materialization.
-`--prune` conflicts with non-installing calls. Scripts (`--script`) are forwarded
-unchanged and use their independent environments/lock policy. Frozen is the
-default workspace policy; explicit `--locked` / `PIXI_LOCKED` remains native.
+## Limitations
 
-List output is tab-separated or JSON, with actual prefix metadata taking priority
-over locked versions. Conda-owned Python metadata is not listed twice. Python
-metadata is read without executing Python or `.pth` files. PyPI marker/extras
-interpretation comes from native `pixi tree --json`.
+`pixi-subset` installs through `pixi install --only` and is tested with Pixi
+0.85 and 0.86, whose selective installation has known gaps:
 
-For source records with no locked version, verification confirms presence only;
-for versioned PyPI records it compares distribution versions. Pixi remains
-responsible for artifact hashes, source rebuilds and source freshness. See the
-[compatibility notes](docs/cli-compatibility.md) for precise verification limits.
+- Pixi does not notice that the subset changed and skips the installation
+  ([prefix-dev/pixi#7561](https://github.com/prefix-dev/pixi/issues/7561)). As a
+  workaround, `pixi subset` deletes Pixi's
+  `conda-meta/.pixi-environment-fingerprint` marker in the environment before
+  and after installing.
+- Removing unselected packages (`--prune`) is not supported yet.
 
-## Workspace defaults
-
-Optionally commit `pixi-subset.toml` beside your workspace manifest:
-
-```toml
-version = 1
-
-[environments.default]
-packages = ["yarp", "idyntree", "pinocchio"]
-
-[environments.dev]
-packages = ["planner", "perception"]
-```
-
-Without a configured default, select all packages declared for that environment.
-Use `exclude --all` before `include` to start empty. Overrides are saved per
-environment in `.pixi/subset.toml` and stay out of version control with `.pixi`.
-`reset` removes your override. `include --all` is a snapshot, not a rule that
-includes future dependencies. Packages removed from the workspace remain visible
-in `show`; exclude them or reset to update your selection.
-
-Ordinary `pixi install/run/shell` retain their full-environment semantics. Avoid
-simultaneous ordinary Pixi and subset operations on the same prefix; preflight
-inventory checks do not constitute a shared transaction with another process.
+See [agent-docs/pixi-cli-gaps.md](agent-docs/pixi-cli-gaps.md) for details.
 
 ## License
 

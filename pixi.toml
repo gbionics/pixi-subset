@@ -19,6 +19,18 @@ probe-pixi = "python tests/pixi_cli_probe.py pixi"
 [dependencies]
 rust = ">=1.100"
 python = ">=3.11"
-pixi = ">=0.86"
+pixi = ">=0.85"
 pkgconf = ">=2.3"
+
+# The tests run the `pixi` found in the environment. These environments pin the
+# native Pixi releases that pixi-subset supports; CI runs the suite in each.
+[feature.pixi085.dependencies]
+pixi = "0.85.*"
+
+[feature.pixi086.dependencies]
+pixi = "0.86.*"
+
+[environments]
+pixi085 = ["pixi085"]
+pixi086 = ["pixi086"]
 

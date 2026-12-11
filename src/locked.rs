@@ -3,8 +3,8 @@
 //! Read-only lock traversal and prefix inventory using published Rattler APIs.
 use crate::state::Selection;
 use miette::{Context, IntoDiagnostic};
-use rattler_conda_types::{MatchSpec, PrefixRecord};
-use rattler_lock::{CondaPackageData, LockFile, LockedPackage};
+use rattler_conda_types::MatchSpec;
+use rattler_lock::{LockFile, LockedPackage};
 use std::{collections::BTreeMap, path::Path};
 
 pub struct Graph {
@@ -108,82 +108,34 @@ impl Graph {
     pub fn names(&self) -> Selection {
         self.packages.keys().cloned().collect()
     }
-    pub fn has_pypi(&self) -> bool {
-        self.packages
-            .values()
-            .any(|p| matches!(p, LockedPackage::Pypi(_)))
+    pub fn is_pypi(&self, name: &str) -> bool {
+        matches!(self.packages.get(name), Some(LockedPackage::Pypi(_)))
     }
 }
 
-pub fn inventory(prefix: &Path) -> miette::Result<BTreeMap<String, PrefixRecord>> {
-    let mut result = BTreeMap::new();
-    for record in PrefixRecord::collect_from_prefix::<PrefixRecord>(prefix)
-        .into_diagnostic()
-        .wrap_err("reading installed Conda inventory")?
-    {
-        let name = record
-            .repodata_record
-            .package_record
-            .name
-            .as_normalized()
-            .to_string();
-        if result.insert(name.clone(), record).is_some() {
-            miette::bail!(
-                "multiple installed Conda records named {name}; cannot verify an ambiguous prefix"
-            );
-        }
-    }
-    Ok(result)
+/// Lock-side name of a package described by native list/tree JSON. Native Pixi
+/// prints PyPI names as written (utils3d_moge); the lock normalizes them.
+pub fn json_name(node: &serde_json::Value) -> Option<String> {
+    let name = node["name"].as_str()?;
+    Some(if node["kind"] == "pypi" {
+        crate::normalize_python_name(name)
+    } else {
+        name.to_owned()
+    })
 }
 
-pub fn verify(graph: &Graph, required: &Selection, prefix: &Path) -> miette::Result<()> {
-    let actual = inventory(prefix)?;
-    let distributions = crate::distributions::inventory(prefix, &actual)?;
-    let mut wrong = Vec::new();
-    for name in required {
-        let matching = match graph.packages.get(name) {
-            Some(LockedPackage::Conda(CondaPackageData::Binary(data))) => {
-                let expected = &data.package_record;
-                actual.get(name).is_some_and(|record| {
-                    let installed = &record.repodata_record.package_record;
-                    installed.version == expected.version
-                        && installed.build == expected.build
-                        && installed.build_number == expected.build_number
-                        && expected
-                            .sha256
-                            .is_none_or(|hash| installed.sha256 == Some(hash))
-                        && expected.md5.is_none_or(|hash| installed.md5 == Some(hash))
-                })
-            }
-            Some(LockedPackage::Conda(CondaPackageData::Source(data))) => {
-                actual.get(name).is_some_and(|record| {
-                    data.record().is_none_or(|expected| {
-                        let installed = &record.repodata_record.package_record;
-                        installed.version == expected.version && installed.build == expected.build
-                    })
-                })
-            }
-            Some(LockedPackage::Pypi(data)) => {
-                distributions.get(name).is_some_and(|distribution| {
-                    data.version().is_none_or(|expected| {
-                        distribution
-                            .version
-                            .parse::<pep440_rs::Version>()
-                            .is_ok_and(|version| &version == expected)
-                    })
-                })
-            }
-            None => false,
-        };
-        if !matching {
-            wrong.push(name.clone());
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_pypi_names_are_normalized_like_the_lock() {
+        let pypi = json!({"name": "Utils3d_MoGe", "kind": "pypi"});
+        assert_eq!(json_name(&pypi).unwrap(), "utils3d-moge");
+        // Conda names keep their underscores.
+        let conda = json!({"name": "binutils_impl_linux-64", "kind": "conda"});
+        assert_eq!(json_name(&conda).unwrap(), "binutils_impl_linux-64");
+        assert!(json_name(&json!({})).is_none());
     }
-    if !wrong.is_empty() {
-        miette::bail!(
-            "`pixi install --only` returned success, but the prefix does not contain the requested locked packages: {}. This reproduces the selective-install revalidation limitation observed in Pixi 0.86. The command/shell was not started; no lockfile or prefix-metadata workaround was applied. See docs/pixi-cli-gaps.md",
-            wrong.join(", ")
-        );
-    }
-    Ok(())
 }

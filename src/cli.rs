@@ -5,10 +5,10 @@
 //! the installed executable's help describes option arity, not a pinned schema.
 use miette::{IntoDiagnostic, bail};
 use regex::Regex;
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, io::IsTerminal, path::PathBuf};
 
 pub const WRAPPED: [&str; 6] = ["install", "run", "shell", "shell-hook", "list", "tree"];
-pub const MANAGEMENT: [&str; 4] = ["include", "exclude", "reset", "show"];
+pub const MANAGEMENT: [&str; 4] = ["insert", "exclude", "reset", "show"];
 
 #[derive(Clone, Debug)]
 pub struct Invocation {
@@ -34,7 +34,7 @@ impl Invocation {
             } else if let Some(path) = text.strip_prefix("--pixi=") {
                 pixi = path.into();
             } else if matches!(text.as_ref(), "--help" | "-h") {
-                print_help();
+                print_help(&prefix);
                 return Ok(None);
             } else if text == "--version" || text == "-V" {
                 println!("pixi-subset {}", env!("CARGO_PKG_VERSION"));
@@ -68,22 +68,175 @@ impl Invocation {
                         miette::miette!("missing option value before subcommand")
                     })?);
                 }
+            } else if let Some(renamed) = match text.as_ref() {
+                "include" => Some("insert"),
+                "remove" => Some("exclude"),
+                _ => None,
+            } {
+                bail!("`pixi subset {text}` is not a subset command; use `pixi subset {renamed}`");
             } else {
                 bail!("unknown subset command {text}; use `pixi subset --help`");
             }
         }
-        print_help();
+        print_help(&prefix);
         Ok(None)
     }
 }
 
-pub fn print_help() {
-    println!(
-        "pixi-subset {}\nPersistent checkout-local package selections\n\nUsage: pixi subset [--pixi PATH] [WORKSPACE OPTIONS] <COMMAND> [ARGS]...\n\nSelection commands:\n  include <PACKAGES>... | --all\n  exclude <PACKAGES>... | --all\n  reset\n  show [--json]\n\ndoctor [--json] reports native capabilities and verification limits.
+/// Mirror native Pixi's `--color`/`PIXI_COLOR` choice for our own help text.
+pub fn use_color(prefix: &[OsString]) -> bool {
+    let mut choice = std::env::var("PIXI_COLOR").ok();
+    let mut arguments = prefix.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = arguments.next() {
+        if arg == "--color" {
+            choice = arguments.next().map(Into::into);
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            choice = Some(value.into());
+        }
+    }
+    match choice.as_deref() {
+        Some("always") => true,
+        Some("never") => false,
+        _ => {
+            std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && std::io::stdout().is_terminal()
+        }
+    }
+}
 
-Wrapped commands: install, run, shell, shell-hook, list, tree\nNative arguments and native --help are forwarded to installed Pixi.\n--prune on materializing commands opts into removal.\n\nInstall delegates to native pixi install --only, with Rattler inventory checks.\nPixi 0.86 selective-install cache and retention limits are detected, not bypassed.\nSee docs/pixi-cli-gaps.md for remaining upstream gaps.",
-        env!("CARGO_PKG_VERSION")
+/// Top-level help laid out and styled like native `pixi --help`.
+pub fn help_text(color: bool) -> String {
+    const SECTIONS: [(&str, &[(&str, &str)]); 4] = [
+        (
+            "Subset Commands",
+            &[
+                (
+                    "insert",
+                    "Insert packages into the subset, or all of them with --all",
+                ),
+                (
+                    "exclude",
+                    "Exclude packages from the subset, or all of them with --all",
+                ),
+                (
+                    "reset",
+                    "Go back to the default subset defined by the workspace",
+                ),
+                ("show", "Show the packages explicitly in the subset"),
+            ],
+        ),
+        (
+            "Wrapped Pixi Commands",
+            &[
+                (
+                    "install",
+                    "Install the subset packages and their dependencies [alias: i]",
+                ),
+                (
+                    "run",
+                    "Install the subset, then run a task or command [alias: r]",
+                ),
+                ("shell", "Install the subset, then start a shell [alias: s]"),
+                (
+                    "shell-hook",
+                    "Install the subset, then print an activation script",
+                ),
+                (
+                    "list",
+                    "List the subset packages and their dependencies [alias: ls]",
+                ),
+                (
+                    "tree",
+                    "Show the dependency tree of the subset packages [alias: t]",
+                ),
+            ],
+        ),
+        (
+            "Diagnostic Commands",
+            &[("doctor", "Report native Pixi capabilities and limitations")],
+        ),
+        (
+            "Options",
+            &[
+                (
+                    "    --pixi <PATH>",
+                    "Pixi executable to delegate to [env: PIXI_SUBSET_PIXI=] [default: pixi]",
+                ),
+                ("-h, --help", "Display help information"),
+                ("-V, --version", "Print version"),
+            ],
+        ),
+    ];
+    // Native Pixi: bold underlined bright-green headers, bright-cyan literals.
+    let header = |text: &str| {
+        if color {
+            format!("\x1b[1m\x1b[4m\x1b[92m{text}:\x1b[0m")
+        } else {
+            format!("{text}:")
+        }
+    };
+    let literal = |text: &str| {
+        if color {
+            format!("\x1b[96m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    };
+    let mut out = format!(
+        "pixi-subset [version {}] - Checkout-Local Package Subsets for Pixi Workspaces.
+
+pixi-subset installs only a subset of the packages, and the dependencies they need, into the
+ordinary environment of a Pixi workspace.
+The subset is saved per checkout; the manifest and lock file are never modified.
+
+Basic Usage:
+    Choose the subset of packages to work with:
+    $ pixi subset exclude --all
+    $ pixi subset insert numpy pytest
+
+    Install the subset and use it:
+    $ pixi subset install
+    $ pixi subset run test
+
+Wrapped commands accept the arguments of the native Pixi command, and their --help is the
+native one. Put native options after the command.
+Installed packages outside the subset are kept unless --prune is given.
+
+Set PIXI_SUBSET_TRACE=1 to print every native Pixi command before it is run.
+
+For more information, see README.md and agent-docs/pixi-cli-gaps.md
+
+{} {} {} {}
+",
+        env!("CARGO_PKG_VERSION"),
+        header("Usage"),
+        literal("pixi subset"),
+        literal("[OPTIONS]"),
+        literal("<COMMAND>"),
     );
+    for (title, rows) in SECTIONS {
+        let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+        out.push_str(&format!("\n{}\n", header(title)));
+        for (name, about) in rows {
+            // Colour option names but not the punctuation between them.
+            let styled = name
+                .split(", ")
+                .map(|part| {
+                    let trimmed = part.trim_start();
+                    let indent = &part[..part.len() - trimmed.len()];
+                    format!("{indent}{}", literal(trimmed))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pad = " ".repeat(width - name.len());
+            out.push_str(&format!("  {styled}{pad}  {about}\n"));
+        }
+    }
+    out
+}
+
+pub fn print_help(prefix: &[OsString]) {
+    print!("{}", help_text(use_color(prefix)));
 }
 
 #[derive(Clone, Debug)]
@@ -413,6 +566,19 @@ mod tests {
             .unwrap();
         assert_eq!(scan.args, ["--prune"]);
         assert!(!scan.prune);
+    }
+
+    #[test]
+    fn help_follows_native_layout_and_only_colors_on_request() {
+        let plain = help_text(false);
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("\nUsage: pixi subset [OPTIONS] <COMMAND>\n"));
+        for verb in WRAPPED.iter().chain(&MANAGEMENT).chain(&["doctor"]) {
+            assert!(plain.contains(&format!("\n  {verb} ")), "{verb}");
+        }
+        assert!(plain.lines().all(|line| line.len() <= 100));
+        let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        assert_eq!(ansi.replace_all(&help_text(true), ""), plain);
     }
 
     #[test]

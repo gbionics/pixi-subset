@@ -3,12 +3,12 @@
 //! Materialization remains a native Pixi subprocess, with read-only planning and
 //! postconditions. No installation, metadata invalidation or lock rewriting here.
 use crate::{
-    cli::{Invocation, NativeHelp, Scan},
+    cli::{Invocation, Scan},
     locked::{self, Graph},
     pixi::{self, Workspace},
     state::{self, Selection, State},
 };
-use miette::IntoDiagnostic;
+use miette::{Context, IntoDiagnostic};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,16 +19,12 @@ use std::{
 pub struct Plan {
     pub name: String,
     pub prefix: PathBuf,
-    pub graph: Graph,
     pub roots: Selection,
-    pub required: Selection,
-    pub retained: BTreeMap<String, (String, String)>,
 }
 
-pub fn environment_name(scan: &Scan) -> String {
+pub fn environment_name(scan: &Scan, workspace: &Workspace) -> String {
     scan.value("environment")
-        .or_else(|| std::env::var("PIXI_ENVIRONMENT_NAME").ok())
-        .unwrap_or_else(|| "default".into())
+        .unwrap_or_else(|| workspace.default_environment())
 }
 
 pub fn selected(
@@ -56,19 +52,16 @@ pub fn selected(
     }
     let mut graph = Graph::load(&workspace.root()?.join("pixi.lock"), name, &platform.name)?;
     let declared = environment.declared();
-    let roots = state::canonical(
-        &state.selection(name, &defaults.selection(name, &declared)),
-        &graph.names(),
-    );
-    if environment
-        .selected_platform
-        .as_ref()
-        .is_some_and(|p| p.name == platform.name)
-    {
-        state::validate(&roots, &declared)?;
-    }
+    // Any locked package of the environment may be in the subset, including
+    // transitive dependencies that the manifest does not declare.
+    let available = graph.names();
+    let (roots, skipped) = state::resolve(state, defaults, name, &declared, &available);
+    state::warn_skipped(&skipped, name);
+    let roots = state::canonical(&roots, &available);
     state::validate(&roots, &graph.names())?;
-    if graph.has_pypi() && !roots.is_empty() {
+    // Conda records never depend on PyPI records, so PyPI packages are only
+    // reachable from PyPI roots; skip the (slow) native export otherwise.
+    if roots.iter().any(|root| graph.is_pypi(root)) {
         // Pixi's public tree export owns marker/extras interpretation. Do not
         // import its internal crates or reimplement its PyPI marker environment.
         let mut args = scan.discovery();
@@ -85,10 +78,10 @@ pub fn selected(
             serde_json::from_slice(&pixi::capture(pixi::child(pixi_executable, "tree", &args))?)
                 .into_diagnostic()?;
         fn edges(node: &Value, result: &mut BTreeMap<String, Selection>) {
-            if let Some(name) = node["name"].as_str() {
+            if let Some(name) = locked::json_name(node) {
                 let adjacent = result.entry(name.to_string()).or_default();
                 for child in node["dependencies"].as_array().into_iter().flatten() {
-                    if let Some(name) = child["name"].as_str() {
+                    if let Some(name) = locked::json_name(child) {
                         adjacent.insert(name.to_string());
                     }
                 }
@@ -110,7 +103,6 @@ fn make_plan(
     defaults: &State,
     name: &str,
     scan: &Scan,
-    install_help: &NativeHelp,
     pixi_executable: &std::path::Path,
 ) -> miette::Result<Plan> {
     let (graph, mut roots) = selected(workspace, state, defaults, name, scan, pixi_executable)?;
@@ -131,17 +123,6 @@ fn make_plan(
         }
         roots = only;
     }
-    let skip = scan
-        .values("skip")
-        .into_iter()
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    let hard_skip = scan
-        .values("skip-with-deps")
-        .into_iter()
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    let required = graph.closure(&roots, &skip, &hard_skip)?;
     let prefix = workspace.environment(name)?.prefix()?.to_path_buf();
     if workspace
         .environment(name)?
@@ -161,63 +142,31 @@ fn make_plan(
             "refusing to switch the platform of a populated prefix: native Pixi may replace that prefix, violating retention of unmanaged files"
         );
     }
-    let mut retained = BTreeMap::new();
-    // An empty additive operation makes no native install call, and therefore
-    // cannot remove or change any inventory (including foreign inventory).
-    if !roots.is_empty() {
-        let installed = locked::inventory(&prefix)?;
-        let distributions = crate::distributions::inventory(&prefix, &installed)?;
-        if !scan.prune {
-            for (name, record) in &installed {
-                if !required.contains(name) {
-                    let record = &record.repodata_record.package_record;
-                    retained.insert(
-                        format!("conda:{name}"),
-                        (record.version.to_string(), record.build.to_string()),
-                    );
-                }
-            }
-            for distribution in distributions
-                .values()
-                .filter(|p| !p.conda_owned && !required.contains(&p.name))
-            {
-                retained.insert(
-                    format!("pypi:{}", distribution.name),
-                    (distribution.version.clone(), String::new()),
-                );
-            }
-        }
-        let foreign: Vec<_> = distributions
-            .values()
-            .filter(|p| !p.conda_owned && !graph.packages.contains_key(&p.name))
-            .map(|p| p.name.clone())
-            .collect();
-        if !scan.prune && !foreign.is_empty() && !install_help.supports("no-prune") {
-            miette::bail!(
-                "independently installed Python distributions absent from the lock could be removed: {}; native --no-prune is unavailable. The prefix was not changed",
-                foreign.join(", ")
-            );
-        }
-        let unknown: Vec<_> = installed
-            .keys()
-            .filter(|n| !graph.packages.contains_key(*n))
-            .cloned()
-            .collect();
-        if !scan.prune && !unknown.is_empty() && !install_help.supports("no-prune") {
-            miette::bail!(
-                "refusing `pixi install --only`: installed packages absent from the lock could be removed: {}. Native --no-prune is unavailable. The prefix was not changed",
-                unknown.join(", ")
-            );
-        }
-    }
     Ok(Plan {
         name: name.into(),
         prefix,
-        graph,
         roots,
-        required,
-        retained,
     })
+}
+
+/// Private Pixi marker of an up-to-date prefix. This is the only prefix file the
+/// wrapper ever deletes; Pixi recreates it and merely revalidates without it.
+pub const FINGERPRINT: &str = "conda-meta/.pixi-environment-fingerprint";
+
+pub fn forget_fingerprint(prefix: &std::path::Path) -> miette::Result<()> {
+    let path = prefix.join(FINGERPRINT);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            if pixi::tracing() {
+                eprintln!("pixi-subset: removed {}", path.display());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("removing {}", path.display())),
+    }
 }
 
 pub fn lock_policy(scan: &Scan, args: &mut Vec<OsString>) {
@@ -292,9 +241,9 @@ pub fn materialize(
         args.extend(scan.without(&["dry-run", "no-install", "as-is"]));
         // Validate native arguments/task resolution before materialization. A dry
         // run with installation disabled cannot start the requested command.
-        let output = pixi::child(&invocation.pixi, "run", &args)
-            .output()
-            .into_diagnostic()?;
+        let mut dry_run = pixi::child(&invocation.pixi, "run", &args);
+        pixi::trace(&dry_run);
+        let output = dry_run.output().into_diagnostic()?;
         if !output.status.success() {
             use std::io::Write;
             std::io::stdout()
@@ -312,10 +261,10 @@ pub fn materialize(
     }
     if scan.prune && !install_help.supports("prune") {
         miette::bail!(
-            "subset --prune requires a native install --prune option; Pixi 0.86 --only retains other locked packages and cannot perform exact pruning. No installation was attempted"
+            "subset --prune requires a native install --prune option; Pixi 0.85/0.86 --only retains other locked packages and cannot perform exact pruning. No installation was attempted"
         );
     }
-    let mut name = environment_name(scan);
+    let mut name = environment_name(scan, workspace);
     let environments = if invocation.verb == "install" && scan.has("all") {
         workspace
             .environments_info
@@ -333,17 +282,7 @@ pub fn materialize(
     // Preflight every reached environment before modifying any prefix.
     let plans: Vec<_> = environments
         .iter()
-        .map(|name| {
-            make_plan(
-                workspace,
-                state,
-                defaults,
-                name,
-                scan,
-                &install_help,
-                &invocation.pixi,
-            )
-        })
+        .map(|name| make_plan(workspace, state, defaults, name, scan, &invocation.pixi))
         .collect::<miette::Result<_>>()?;
     for plan in &plans {
         if plan.roots.is_empty() {
@@ -401,48 +340,16 @@ pub fn materialize(
                 args.push("--no-prune".into());
             }
             args.extend(native_args);
-            pixi::run(pixi::child(&invocation.pixi, "install", &args))?;
-            locked::verify(&plan.graph, &plan.required, &plan.prefix)?;
-            if !scan.prune {
-                let installed = locked::inventory(&plan.prefix)?;
-                let distributions = crate::distributions::inventory(&plan.prefix, &installed)?;
-                for (key, (version, build)) in &plan.retained {
-                    let unchanged = if let Some(name) = key.strip_prefix("conda:") {
-                        installed.get(name).is_some_and(|p| {
-                            p.repodata_record.package_record.version.to_string() == *version
-                                && p.repodata_record.package_record.build.as_str() == build.as_str()
-                        })
-                    } else {
-                        distributions
-                            .get(key.strip_prefix("pypi:").unwrap())
-                            .is_some_and(|p| p.version == *version)
-                    };
-                    if !unchanged {
-                        miette::bail!(
-                            "native selective installation unexpectedly changed retained package {key}; the command/shell was not started"
-                        );
-                    }
-                }
-            }
-            if scan.prune {
-                let installed = locked::inventory(&plan.prefix)?;
-                let mut extra: Vec<_> = installed
-                    .keys()
-                    .filter(|n| !plan.required.contains(*n))
-                    .map(|n| format!("conda:{n}"))
-                    .collect();
-                extra.extend(
-                    crate::distributions::inventory(&plan.prefix, &installed)?
-                        .into_values()
-                        .filter(|p| !p.conda_owned && !plan.required.contains(&p.name))
-                        .map(|p| format!("pypi:{}", p.name)),
-                );
-                if !extra.is_empty() {
-                    miette::bail!(
-                        "native --prune did not prune the requested subset: {}",
-                        extra.join(", ")
-                    );
-                }
+            // Workaround for prefix-dev/pixi#7561: the fingerprint describes the
+            // full lock, so native install would skip a changed --only selection.
+            // Drop it again afterwards so the partial prefix is never recorded as
+            // a complete environment for ordinary `pixi install`.
+            forget_fingerprint(&plan.prefix)?;
+            let status = pixi::status(pixi::child(&invocation.pixi, "install", &args));
+            forget_fingerprint(&plan.prefix)?;
+            let status = status?;
+            if !status.success() {
+                pixi::exit_status(status);
             }
         }
     }
@@ -587,4 +494,34 @@ fn task_environments(
         }
     }
     Ok(environments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_fingerprint_is_removed_from_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        // A prefix that does not exist yet is not an error.
+        forget_fingerprint(&dir.path().join("missing")).unwrap();
+        let meta = dir.path().join("conda-meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        for name in [
+            ".pixi-environment-fingerprint",
+            "pixi",
+            "history",
+            "tzdata-1-0.json",
+        ] {
+            std::fs::write(meta.join(name), "x").unwrap();
+        }
+        forget_fingerprint(dir.path()).unwrap();
+        forget_fingerprint(dir.path()).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&meta)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["history", "pixi", "tzdata-1-0.json"]);
+    }
 }

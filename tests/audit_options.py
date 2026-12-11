@@ -21,7 +21,12 @@ if __name__ == '__main__':
     for verb in VERBS:
         native = subprocess.run([args.pixi, verb, '--help'], capture_output=True, text=True, check=True)
         wrapper = subprocess.run([args.subset, '--pixi', args.pixi, verb, '--help'], capture_output=True, text=True, check=True)
-        assert wrapper.stdout == native.stdout, f'{verb}: native help was not forwarded verbatim'
+        if verb in ('list', 'tree'):
+            # Only the highlight legend differs: it describes the subset too.
+            assert 'explicitly in the subset' in wrapper.stdout.replace('\n', ' '), f'{verb}: subset highlight legend missing'
+            assert wrapper.stdout.splitlines()[-5:] == native.stdout.splitlines()[-5:], f'{verb}: native help was not forwarded'
+        else:
+            assert wrapper.stdout == native.stdout, f'{verb}: native help was not forwarded verbatim'
         assert options(native.stdout) == options(wrapper.stdout), verb
         print(f'{verb}: all {len(options(native.stdout))} advertised options delegated')
     print('Help/option forwarding passed; native installation is separately verified')

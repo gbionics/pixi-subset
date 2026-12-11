@@ -2,9 +2,9 @@
 
 The installed Pixi executable owns installation, source builds, Python package
 installation, activation and command execution. Only released rattler_lock,
-rattler_conda_types and pep440_rs crates are linked for read-only planning and
-inventory checks. No Pixi Git dependencies, private prefix metadata manipulation,
-lockfile rewriting, shadow workspace or independent installer is used.
+rattler_conda_types crates are linked for read-only planning. The installed environment is not
+inspected. No Pixi Git dependencies, private prefix metadata manipulation beyond
+the fingerprint reset described below, lockfile rewriting, shadow workspace or independent installer is used.
 
 ## Delegation
 
@@ -16,13 +16,12 @@ belongs before the verb. Put native options after the verb.
 
 Install delegates the original arguments after replacing workspace/environment
 routing and --only roots. Temporary --only must be inside the saved closure;
---skip and --skip-with-deps remain native options and are reflected in expected
-inventory. Repeated environments and --all are materialized individually.
+--skip and --skip-with-deps remain native options. Repeated environments and --all are materialized individually.
 
 Run validates arguments/task resolution with a native dry run and installation
 disabled before materialization. Common configuration/install options are
 projected onto install using its live help. Run/shell/shell-hook execute with
-native installation disabled after all reached prefixes pass verification.
+native installation disabled after all reached prefixes are installed.
 The state lock is released before child processes. Native stdout/stderr and
 failure status propagate; Unix signals use conventional 128+signal exit codes.
 
@@ -40,12 +39,11 @@ records remain untouched for native Pixi to consume. PyPI edges come from native
 marker/extras-aware tree JSON; a selected PyPI package also requires the locked
 Python interpreter and its Conda dependency closure.
 
-List reads actual PrefixRecords and Python dist-info/egg-info metadata, enriching
-it with native metadata where available. It includes inventory absent from the
-lock and overrides locked version/build data. Conda-owned distribution metadata
-is not duplicated. Text is tab-separated, not Pixi's aligned/colorized table.
-Python and .pth files are never executed for inventory discovery. Ambiguous names,
-duplicate metadata and legacy egg-link cases are rejected rather than guessed.
+List prints the locked closure of the selected roots, i.e. what subset install
+materializes, whether or not it is installed. The prefix is not read. Default-field
+rows of binary Conda records come from the lock; JSON, other fields and
+source/PyPI records come from native list --json --no-install filtered to that
+closure. Text is an aligned table in the layout and colors of native list.
 Native field names are read from help; new display semantics may require renderer
 changes even though execution arguments are not restricted to a pinned schema.
 
@@ -57,21 +55,14 @@ Pixi can replace that prefix and discard unmanaged files.
 
 ## Verification boundaries
 
-- Binary Conda packages: installed version, build, build number, and available
-  locked SHA256/MD5 metadata must agree.
-- Source Conda packages: installed presence is required; full locked records also
-  compare version/build. Partial source records have no version to compare.
-- PyPI distributions: installed presence and any locked version are checked using
-  PEP 440 equality. Unversioned local-source records can only be checked for
-  presence. Artifact hashes and rebuild/source freshness remain native Pixi's job.
-- Previously installed packages outside the requested closure must remain at their
-  previous versions/builds unless pruning was explicitly requested.
-
-A successful native install exit code is insufficient. Failed verification stops
-run/shell before starting the user command. It does not roll back native changes,
-repair fingerprints or claim to fix a native installer bug. Installation is
-refused up front when external inventory could be lost and no native retention
-control exists. Empty additive selections make no install call.
+The result of native installation is not verified: a successful exit code is
+trusted for the requested packages, for packages retained outside the subset and
+for pruning. Artifact hashes and rebuild/source freshness are native Pixi's job.
+The only private Pixi metadata touched is conda-meta/.pixi-environment-fingerprint,
+deleted before and after native install as the prefix-dev/pixi#7561 workaround.
+The environment is not inspected before installing either: installed packages
+absent from the lock can be removed by native installation. Empty additive
+selections make no install call.
 
 Task planning uses native task-list JSON. Simple cross-environment dependencies
 are supported. Ambiguous feature definitions, unresolved default environments,
@@ -81,5 +72,5 @@ or prepare the environments explicitly where appropriate.
 
 See [the CLI gap report](pixi-cli-gaps.md) and `pixi subset doctor`. Capability
 names in help alone do not prove behavioral correctness. Tests using source/PyPI
-fixtures and a mock installer verify planning, delegation and postconditions;
+fixtures and a mock installer verify planning and delegation;
 they are not claims of live backend builds or wheel installations.

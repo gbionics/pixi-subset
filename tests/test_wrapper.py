@@ -21,7 +21,12 @@ class WrapperTests(unittest.TestCase):
     def setUpClass(cls):
         cls.launchers = tempfile.TemporaryDirectory()
         cls.pixi = Path(cls.launchers.name) / ('pixi.exe' if os.name == 'nt' else 'pixi')
-        subprocess.run(['rustc', str(ROOT / 'tests/fixtures/fake-pixi.rs'), '-o', str(cls.pixi)], check=True)
+        # Bare rustc ignores Cargo's linker setting; the Pixi environment provides
+        # its compiler only through CARGO_TARGET_<TRIPLE>_LINKER, without a `cc`.
+        linker = next((value for key, value in os.environ.items()
+                       if key.startswith('CARGO_TARGET_') and key.endswith('_LINKER')), None)
+        flags = ['-C', f'linker={linker}'] if linker and not shutil.which('cc') else []
+        subprocess.run(['rustc', *flags, str(ROOT / 'tests/fixtures/fake-pixi.rs'), '-o', str(cls.pixi)], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -30,7 +35,7 @@ class WrapperTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        (self.root / 'pixi.toml').write_text('workspace marker')
+        (self.root / 'pixi.toml').write_text('[workspace]\nname = "demo"\n')
         self.env = os.environ.copy()
         for name in ('PIXI_ENVIRONMENT_NAME', 'PIXI_NO_INSTALL', 'PIXI_FROZEN', 'PIXI_LOCKED'):
             self.env.pop(name, None)
@@ -91,7 +96,7 @@ class WrapperTests(unittest.TestCase):
                 self.env['FAKE_PIXI_METADATA'] = str(graph.root / 'metadata.json')
                 self.env['FAKE_PIXI_TREE_JSON'] = str(graph.root / 'tree.json')
                 self.env['FAKE_PIXI_INSTALL_EXIT'] = '7'
-                self.call('exclude', '--all'); self.call('include', package)
+                self.call('exclude', '--all'); self.call('insert', package)
                 self.call('install', expected=7)
                 installation = self.calls()[-1]
                 self.assertEqual(installation[0], 'install')
@@ -99,41 +104,6 @@ class WrapperTests(unittest.TestCase):
                 self.assertIn(package, installation)
                 self.assertNotIn('--subset-file', installation)
                 # This verifies delegation only, not a real source/PyPI build.
-
-    def test_source_and_pypi_postconditions(self):
-        from conda_fixture import workspace, source_graph, pypi_graph
-        native = shutil.which('pixi') or str(ROOT / '.pixi/envs/default/bin/pixi')
-        for prepare, package in [(source_graph, 'planner'), (pypi_graph, 'demo')]:
-            with workspace() as graph, self.subTest(package=package):
-                subprocess.run([native, 'install', '--frozen', '--only', 'planner', '-m', str(graph.manifest)], capture_output=True, check=True)
-                prepare(graph)
-                prefix = graph.root / '.pixi/envs/default'
-                if package == 'demo':
-                    record = json.loads(next((prefix / 'conda-meta').glob('math-*.json')).read_text())
-                    record.update(name='python', version='3.14.6', files=[], paths_data={'paths': [], 'paths_version': 1})
-                    (prefix / 'conda-meta/python-3.14.6-0.json').write_text(json.dumps(record))
-                    site = prefix / 'lib/python3.14/site-packages'
-                    for distribution in ['demo', 'active']:
-                        metadata = site / f'{distribution}-1.0.dist-info/METADATA'
-                        metadata.parent.mkdir(parents=True, exist_ok=True)
-                        metadata.write_text(f'Name: {distribution}\nVersion: 1.0\n')
-                metadata = subprocess.check_output([native, 'info', '--json', '-m', str(graph.manifest)], text=True)
-                (graph.root / 'metadata.json').write_text(metadata)
-                tree = subprocess.check_output([native, 'tree', '--json', '--no-install', '--frozen', '-m', str(graph.manifest)], text=True)
-                (graph.root / 'tree.json').write_text(tree)
-                self.env['FAKE_PIXI_METADATA'] = str(graph.root / 'metadata.json')
-                self.env['FAKE_PIXI_TREE_JSON'] = str(graph.root / 'tree.json')
-                self.env['FAKE_PIXI_INSTALL_EXIT'] = '0'
-                self.call('exclude', '--all'); self.call('include', package)
-                self.call('install')
-                # The mock only returns success. These checks exercise inventory
-                # postconditions, not a live source build or wheel installation.
-                if package == 'demo':
-                    (site / 'active-1.0.dist-info/METADATA').write_text('Name: active\nVersion: 2.0\n')
-                else:
-                    next((prefix / 'conda-meta').glob('planner-*.json')).unlink()
-                failure = self.call('install', expected=1)
-                self.assertIn('returned success', failure.stderr)
 
     def test_native_help_is_not_a_pinned_inventory(self):
         self.call('install', '--help')
@@ -151,12 +121,13 @@ class WrapperTests(unittest.TestCase):
 
     def test_management_defaults_snapshot_and_stale_roots(self):
         self.call('exclude', '--all')
-        self.call('include', 'planner')
+        self.call('insert', 'planner')
         self.assertEqual(json.loads(self.call('show', '--json').stdout), ['planner'])
-        self.call('include', 'typo', expected=1)
-        self.call('include', '--all')
+        self.call('insert', 'typo', expected=1)
+        self.call('insert', '--all')
         self.assertEqual(json.loads(self.call('show', '--json').stdout), ['perception', 'planner', 'py-pkg'])
-        (self.root / 'pixi-subset.toml').write_text('version = 1\n[environments.default]\npackages = ["planner"]\n')
+        with (self.root / 'pixi.toml').open('a') as manifest:
+            manifest.write('[tool.pixi-subset.environments.default]\ndefault-subset-packages = ["planner"]\n')
         self.call('reset')
         self.assertEqual(json.loads(self.call('show', '--json').stdout), ['planner'])
 

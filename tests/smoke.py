@@ -25,34 +25,59 @@ with workspace() as graph:
         assert (graph.manifest.read_bytes(), graph.lockfile.read_bytes()) == graph.before, 'workspace files changed'
         return result
     call('exclude', '--all')
-    call('include', 'planner')
+    call('insert', 'planner')
     assert installed(graph.root) == []
+    # list reports the locked subset closure before anything is installed.
+    assert {p['name'] for p in json.loads(call('list', '--json').stdout)} == {'math', 'planner'}
     call('install', '--definitely-not-a-pixi-option', expected=2)
     call('run', '--definitely-not-a-pixi-option', 'echo', 'unused', expected=2)
     assert installed(graph.root) == [], 'invalid native arguments installed packages'
     call('install', '--')
     assert installed(graph.root) == ['math', 'planner']
     assert {p['name'] for p in json.loads(call('list', '--json').stdout)} == {'math', 'planner'}
-    assert call('list', '--fields', 'name,version', '^planner$').stdout.strip() == 'planner\t1.0'
+    assert {p['name'] for p in json.loads(call('list', '--json').stdout) if p['in_subset']} == {'planner'}
+    assert call('list', '--fields', 'name,version', '^planner$').stdout.split() == ['Name', 'Version', 'planner', '1.0']
+    assert call('list', '--fields', 'name', '--sort-by', 'size').stdout.split()[1:] in (['math', 'planner'], ['planner', 'math'])
     assert [n['name'] for n in json.loads(call('tree', '--json').stdout)] == ['planner']
+    assert [(n['in_subset'], n['dependencies'][0]['in_subset']) for n in json.loads(call('tree', '--json').stdout)] == [(True, False)]
     reverse = json.loads(call('tree', '--json', '--invert', '^math$').stdout)
     assert {n['name'] for n in reverse[0]['required_by']} == {'planner'}
     assert 'subset-task' in call('run', 'hello').stdout
     call('shell-hook', '--shell', 'bash')
-    call('include', 'perception')
-    # Native 0.86 can report success without installing an expanded selection.
-    # A wrapper must either prove success or stop before running the user command.
-    result = subprocess.run([binary, '--pixi', pixi, '-m', str(graph.manifest), 'run', 'echo', 'SHOULD_ONLY_RUN_AFTER_VERIFICATION'], text=True, capture_output=True)
-    if 'perception' not in installed(graph.root):
-        assert result.returncode != 0 and 'returned success' in result.stderr, result.stderr
-        assert 'SHOULD_ONLY_RUN_AFTER_VERIFICATION' not in result.stdout
-        print('Native --only revalidation failure was detected before command execution')
-    else:
-        assert result.returncode == 0 and 'SHOULD_ONLY_RUN_AFTER_VERIFICATION' in result.stdout
+    call('insert', 'perception')
+    # prefix-dev/pixi#7561: native 0.85/0.86 reports success without installing an
+    # expanded selection, because the prefix fingerprint describes the full lock.
+    # The wrapper resets that fingerprint, so the changed subset is installed.
+    fingerprint = graph.root / '.pixi/envs/default/conda-meta/.pixi-environment-fingerprint'
+    assert not fingerprint.exists(), 'fingerprint left behind by a subset install'
+    result = call('run', 'echo', 'RUNS_AFTER_VERIFICATION')
+    assert 'RUNS_AFTER_VERIFICATION' in result.stdout
+    assert installed(graph.root) == ['math', 'perception', 'planner'], installed(graph.root)
+    assert not fingerprint.exists()
+    # The same holds when native Pixi itself wrote the fingerprint in between.
+    native = subprocess.run([pixi, 'install', '--frozen', '--only', 'planner', '-m', str(graph.manifest)], text=True, capture_output=True)
+    assert native.returncode == 0, native.stderr
+    wrote_fingerprint = fingerprint.exists()
+    call('insert', '--all')
+    call('install')
+    assert set(installed(graph.root)) >= {'graphics', 'gui', 'math', 'perception', 'planner'}, installed(graph.root)
+    assert not fingerprint.exists()
+    print(f'Changed subsets were installed (native fingerprint present before reset: {wrote_fingerprint})')
+
 with workspace() as graph:
-    # Use a fresh prefix: Pixi 0.86 may cache the full lock fingerprint even
+    # A subset install must not leave a fingerprint claiming a complete prefix:
+    # an ordinary full install afterwards has to install the rest.
+    call('exclude', '--all'); call('insert', 'planner')
+    call('install')
+    assert installed(graph.root) == ['math', 'planner']
+    native = subprocess.run([pixi, 'install', '--frozen', '-m', str(graph.manifest)], text=True, capture_output=True)
+    assert native.returncode == 0, native.stderr
+    assert set(installed(graph.root)) >= {'graphics', 'gui', 'math', 'perception', 'planner'}, installed(graph.root)
+
+with workspace() as graph:
+    # Use a fresh prefix: Pixi 0.85/0.86 may cache the full lock fingerprint even
     # after a partial installation, which is exactly the bug guarded above.
-    call('exclude', '--all'); call('include', 'planner')
+    call('exclude', '--all'); call('insert', 'planner')
     native = subprocess.run([pixi, 'install', '--frozen', '-m', str(graph.manifest)], text=True, capture_output=True)
     assert native.returncode == 0, native.stderr
     call('exclude', 'perception')
@@ -66,7 +91,7 @@ with workspace() as graph:
         assert '--prune' in error.stderr and unmanaged.read_text() == 'keep'
     # Each reached task environment must be prepared from its own selection.
     call('exclude', '-e', 'other', '--all')
-    call('include', '-e', 'other', 'planner')
+    call('insert', '-e', 'other', 'planner')
     assert 'subset-task' in call('run', 'cross').stdout
     assert {p['name'] for p in json.loads(call('list', '-e', 'other', '--json').stdout)} == {'planner', 'math'}
     call('install', '-e', 'default', '-e', 'other', '--only', 'planner')
@@ -78,48 +103,49 @@ with workspace() as graph:
     subprocess.run([binary, '--pixi', pixi, 'doctor', '--json'], capture_output=True, check=True)
 
 with workspace() as graph:
-    # Installing a package absent from the current lock cannot be protected by --only.
-    graph.manifest.write_text(graph.manifest.read_text().replace('[dependencies]', '[dependencies]\noutsider = "*"'))
-    graph.lock['packages'].append(graph.outsider)
-    graph.lock['environments']['default']['packages'][graph.platform].append({'conda': graph.outsider['conda']})
-    graph.lockfile.write_text(json.dumps(graph.lock))
-    native = subprocess.run([pixi, 'install', '--frozen', '-m', str(graph.manifest)], text=True, capture_output=True)
-    assert native.returncode == 0, native.stderr
-    graph.manifest.write_bytes(graph.before[0]); graph.lockfile.write_bytes(graph.before[1])
-    call('exclude', '--all'); call('include', 'planner')
-    before = installed(graph.root)
-    if '--no-prune' not in subprocess.check_output([pixi, 'install', '--help'], text=True):
-        blocked = call('install', expected=1)
-        assert 'absent from the lock' in blocked.stderr
-        assert installed(graph.root) == before
-    assert 'outsider' in {p['name'] for p in json.loads(call('list', '--json').stdout)}
-
-with workspace() as graph:
-    # Prefix inspection must not import Python modules or execute .pth files.
-    site = graph.root / '.pixi/envs/default/lib/python3.14/site-packages'
-    dist = site / 'extra_pkg-1.0.dist-info'
-    dist.mkdir(parents=True)
-    (dist / 'METADATA').write_text('Name: Extra_Pkg\nVersion: 1.0\n')
-    (site / 'poison.pth').write_text('raise RuntimeError("never execute")')
+    # A locked transitive dependency (math is only required by planner and
+    # perception) can be put in the subset even though pixi.toml does not list it.
+    call('exclude', '--all')
+    call('insert', 'math')
+    assert json.loads(call('show', '--json').stdout) == ['math']
     listed = json.loads(call('list', '--json').stdout)
-    assert listed[0]['name'] == 'extra-pkg' and listed[0]['kind'] == 'pypi'
-    call('exclude', '--all'); call('include', 'planner')
-    blocked = call('install', expected=1)
-    assert 'Python distributions absent from' in blocked.stderr
-    assert (dist / 'METADATA').is_file()
+    assert [(p['name'], p['in_subset'], p['is_explicit']) for p in listed] == [('math', True, False)]
+    assert [(n['name'], n['in_subset']) for n in json.loads(call('tree', '--json').stdout)] == [('math', True)]
+    call('install')
+    assert installed(graph.root) == ['math']
+    assert 'not part of this environment' in call('insert', 'no-such-package', expected=1).stderr
+    call('reset')
+    # The default subset is shared by all platforms: names that are not part of
+    # this platform's environment are skipped with a warning, the rest is used.
+    def with_default(*args, expected=0):
+        graph.manifest.write_bytes(graph.before[0] + b'\n[tool.pixi-subset.environments.default]\ndefault-subset-packages = ["math", "only-on-another-platform"]\n')
+        try:
+            result = subprocess.run([binary, '--pixi', pixi, '-m', str(graph.manifest), *args], text=True, capture_output=True)
+        finally:
+            graph.manifest.write_bytes(graph.before[0])
+        assert result.returncode == expected, (args, result.stdout, result.stderr)
+        return result
+    shown = with_default('show', '--json')
+    assert json.loads(shown.stdout) == ['math'] and 'only-on-another-platform' in shown.stderr, shown
+    listed = with_default('list', '--json')
+    assert [p['name'] for p in json.loads(listed.stdout)] == ['math'] and 'skipping default subset packages' in listed.stderr
+    # A stale name in the local subset is an error instead.
+    (graph.root / '.pixi/subset.toml').write_text('version = 1\n[environments.default]\nsubset-packages = ["math", "gone"]\n')
+    assert 'gone' in call('list', expected=1).stderr
+    call('reset')
 
 with workspace() as graph:
     source_graph(graph)
-    call('exclude', '--all'); call('include', 'planner')
+    call('exclude', '--all'); call('insert', 'planner')
     tree = json.loads(call('tree', '--json').stdout)
     assert tree[0]['name'] == 'planner'
     assert tree[0]['dependencies'][0]['name'] == 'math'
 
 with workspace() as graph:
     pypi_graph(graph)
-    call('exclude', '--all'); call('include', 'demo')
+    call('exclude', '--all'); call('insert', 'demo')
     tree = json.loads(call('tree', '--json').stdout)
     assert tree[0]['name'] == 'demo'
     assert {node['name'] for node in tree[0]['dependencies']} == {'active'}
 
-print('Real Pixi --only installation, inventory/graph views and retention/cache guards passed')
+print('Real Pixi --only installation, changed subsets, locked list and graph views passed')

@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Generative Bionics S.R.L.
 // SPDX-License-Identifier: BSD-3-Clause
 mod cli;
-mod distributions;
 mod locked;
 mod operations;
 mod pixi;
@@ -47,7 +46,7 @@ struct Management {
 }
 #[derive(Subcommand)]
 enum SelectionCommand {
-    Include(Packages),
+    Insert(Packages),
     Exclude(Packages),
     Reset,
     Show {
@@ -78,6 +77,9 @@ fn main() -> miette::Result<()> {
     let materializes =
         ["install", "run", "shell", "shell-hook"].contains(&invocation.verb.as_str());
     let scan = native.scan(&invocation.args, invocation.verb == "run", materializes)?;
+    if ["list", "tree"].contains(&invocation.verb.as_str()) && (scan.has("help") || scan.has("h")) {
+        return views::help(&invocation);
+    }
     if scan.has("help") || scan.has("h") || scan.has("script") {
         return pixi::run(pixi::child(
             &invocation.pixi,
@@ -109,16 +111,32 @@ fn main() -> miette::Result<()> {
         return pixi::run(pixi::child(&invocation.pixi, &invocation.verb, &forwarded));
     }
     let workspace = pixi::Workspace::discover(&invocation.pixi, &scan.discovery())?;
-    let name = operations::environment_name(&scan);
+    let name = operations::environment_name(&scan, &workspace);
     let directory = workspace.root()?.join(".pixi");
     fs::create_dir_all(&directory).into_diagnostic()?;
     let guard = state_lock(&directory)?;
     let state = State::load(&directory.join("subset.toml"))?;
-    let defaults = State::load(&workspace.root()?.join("pixi-subset.toml"))?;
+    let defaults = State::defaults(workspace.manifest()?)?;
     drop(guard);
     if invocation.verb == "list" {
         operations::validate_locked(&invocation, &scan, &workspace, &name)?;
-        return views::list(&invocation, &scan, &native, &workspace, &name);
+        let (graph, roots) = operations::selected(
+            &workspace,
+            &state,
+            &defaults,
+            &name,
+            &scan,
+            &invocation.pixi,
+        )?;
+        return views::list(
+            &invocation,
+            &scan,
+            &native,
+            &workspace,
+            &name,
+            &graph,
+            &roots,
+        );
     }
     if invocation.verb == "tree" {
         operations::validate_locked(&invocation, &scan, &workspace, &name)?;
@@ -181,19 +199,42 @@ fn manage(invocation: cli::Invocation) -> miette::Result<()> {
     let workspace = pixi::Workspace::discover(&invocation.pixi, &discovery)?;
     let name = parsed
         .environment
-        .or_else(|| std::env::var("PIXI_ENVIRONMENT_NAME").ok())
-        .unwrap_or_else(|| "default".into());
+        .unwrap_or_else(|| workspace.default_environment());
     let declared = workspace.environment(&name)?.declared();
     let directory = workspace.root()?.join(".pixi");
     fs::create_dir_all(&directory).into_diagnostic()?;
     let _guard = state_lock(&directory)?;
     let path = directory.join("subset.toml");
     let mut state = State::load(&path)?;
-    let defaults = State::load(&workspace.root()?.join("pixi-subset.toml"))?;
-    let mut selected = state::canonical(
-        &state.selection(&name, &defaults.selection(&name, &declared)),
-        &declared,
-    );
+    let defaults = State::defaults(workspace.manifest()?)?;
+    // Transitive dependencies can be in the subset too; they are only known
+    // from the lock file. Without a readable lock, fall back to declared names
+    // and do not judge the default subset.
+    let environment = workspace.environment(&name)?;
+    let locked = environment.platform(None).ok().and_then(|platform| {
+        locked::Graph::load(
+            &workspace.root().ok()?.join("pixi.lock"),
+            &name,
+            &platform.name,
+        )
+        .ok()
+    });
+    let available: Selection = match &locked {
+        Some(graph) => declared.union(&graph.names()).cloned().collect(),
+        None => declared
+            .iter()
+            .chain(
+                defaults
+                    .environments
+                    .get(&name)
+                    .iter()
+                    .flat_map(|e| &e.packages),
+            )
+            .cloned()
+            .collect(),
+    };
+    let (mut selected, skipped) = state::resolve(&state, &defaults, &name, &declared, &available);
+    state::warn_skipped(&skipped, &name);
     match parsed.command {
         SelectionCommand::Show { json } => {
             if json {
@@ -211,15 +252,15 @@ fn manage(invocation: cli::Invocation) -> miette::Result<()> {
         SelectionCommand::Reset => {
             state.environments.remove(&name);
         }
-        SelectionCommand::Include(packages) => {
+        SelectionCommand::Insert(packages) => {
             if packages.all {
                 selected = declared;
             } else {
                 let requested = state::canonical(
                     &packages.packages.into_iter().collect::<Selection>(),
-                    &declared,
+                    &available,
                 );
-                state::validate(&requested, &declared)?;
+                state::validate(&requested, &available)?;
                 selected.extend(requested);
             }
             state
@@ -232,7 +273,7 @@ fn manage(invocation: cli::Invocation) -> miette::Result<()> {
             } else {
                 let requested = state::canonical(
                     &packages.packages.into_iter().collect::<Selection>(),
-                    &declared,
+                    &available,
                 );
                 selected.retain(|name| !requested.contains(name));
             }
@@ -251,13 +292,14 @@ fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
     }
     let help = pixi::help(&invocation.pixi, "install")?;
     let report = serde_json::json!({
-        "lockfile_and_conda_inventory": "published Rattler crates",
-        "installation": "external pixi install --only, with preflight and post-verification",
+        "lockfile": "published Rattler crates",
+        "installation": "external pixi install --only; the environment is not inspected before or after",
         "install_only": help.supports("only"),
         "prune": help.supports("prune"),
         "no_prune": help.supports("no-prune"),
-        "source_and_pypi_installation": "delegated to Pixi; versioned records checked, partial/local sources checked for presence only",
-        "limitations": ["changed --only selection can return success without installing requested packages on Pixi 0.86", "inventory absent from the lock blocks installation unless native --no-prune is supported", "source rebuild freshness stays with Pixi; partial/local sources have no locked version to compare", "complex/templated task planning is rejected when it cannot be resolved from native JSON"]
+        "source_and_pypi_installation": "delegated to Pixi; not verified by pixi-subset",
+        "workarounds": ["conda-meta/.pixi-environment-fingerprint is deleted before and after native install so a changed --only selection is installed (prefix-dev/pixi#7561)"],
+        "limitations": ["installed packages absent from the lock can be removed by native installation; this is not checked", "the result of native installation is not verified; source rebuild freshness stays with Pixi", "complex/templated task planning is rejected when it cannot be resolved from native JSON"]
     });
     if json {
         println!(
@@ -265,9 +307,7 @@ fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
             serde_json::to_string_pretty(&report).into_diagnostic()?
         );
     } else {
-        println!(
-            "Lockfile/inventory: released Rattler crates; install: external Pixi --only with verification."
-        );
+        println!("Lockfile: released Rattler crates; install: external Pixi --only.");
         println!(
             "Native --only: {}; --prune: {}; --no-prune: {}",
             help.supports("only"),
@@ -275,7 +315,7 @@ fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
             help.supports("no-prune")
         );
         println!(
-            "Source builds and PyPI stay with Pixi. Cache/retention limitations are checked, not bypassed. See docs/pixi-cli-gaps.md and `pixi run probe-pixi`."
+            "Source builds and PyPI stay with Pixi. The environment fingerprint is reset around each install (prefix-dev/pixi#7561); the environment is not inspected before or after installing. See agent-docs/pixi-cli-gaps.md and `pixi run probe-pixi`."
         );
     }
     if !help.supports("only") {

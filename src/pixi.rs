@@ -31,7 +31,38 @@ pub fn exit_status(status: ExitStatus) -> ! {
     std::process::exit(status.code().unwrap_or(1));
 }
 
+/// With PIXI_SUBSET_TRACE set (and not 0/false), print each native Pixi
+/// command to stderr before running it, quoted for copy and paste.
+pub fn tracing() -> bool {
+    std::env::var("PIXI_SUBSET_TRACE")
+        .is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
+}
+
+pub fn trace(command: &Command) {
+    if !tracing() {
+        return;
+    }
+    let quote = |word: &std::ffi::OsStr| {
+        let word = word.to_string_lossy();
+        let plain = !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_=./:,+@%^".contains(c));
+        if plain {
+            word.into_owned()
+        } else {
+            format!("'{}'", word.replace('\'', "'\\''"))
+        }
+    };
+    let line: Vec<String> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(quote)
+        .collect();
+    eprintln!("pixi-subset: running: {}", line.join(" "));
+}
+
 pub fn status(mut command: Command) -> miette::Result<ExitStatus> {
+    trace(&command);
     command
         .status()
         .into_diagnostic()
@@ -47,6 +78,7 @@ pub fn run(command: Command) -> miette::Result<()> {
 }
 
 pub fn capture(mut command: Command) -> miette::Result<Vec<u8>> {
+    trace(&command);
     let output = command
         .stderr(Stdio::inherit())
         .output()
@@ -138,6 +170,27 @@ impl Workspace {
         args.push("--json".into());
         serde_json::from_slice(&capture(child(pixi, "info", &args))?)
             .into_diagnostic().wrap_err("reading `pixi info --json`; workspace metadata must include environment dependencies")
+    }
+    pub fn manifest(&self) -> miette::Result<&Path> {
+        self.project_info
+            .as_ref()
+            .map(|p| p.manifest_path.as_path())
+            .ok_or_else(|| miette::miette!("Pixi did not discover a workspace"))
+    }
+    /// The environment used when none is requested, following native Pixi:
+    /// PIXI_ENVIRONMENT_NAME counts only inside a Pixi shell/run (PIXI_IN_SHELL)
+    /// of this same workspace, otherwise it is `default`.
+    pub fn default_environment(&self) -> String {
+        let same_workspace = std::env::var_os("PIXI_PROJECT_MANIFEST").is_none_or(|activated| {
+            self.manifest().is_ok_and(|manifest| {
+                let resolve = |path: &Path| path.canonicalize().unwrap_or(path.to_path_buf());
+                resolve(Path::new(&activated)) == resolve(manifest)
+            })
+        });
+        std::env::var("PIXI_ENVIRONMENT_NAME")
+            .ok()
+            .filter(|_| std::env::var_os("PIXI_IN_SHELL").is_some() && same_workspace)
+            .unwrap_or_else(|| "default".into())
     }
     pub fn root(&self) -> miette::Result<&Path> {
         self.project_info
