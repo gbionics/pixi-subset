@@ -41,6 +41,9 @@ struct Management {
     config_file: Option<OsString>,
     #[arg(long, global = true)]
     no_config: bool,
+    /// Accepted like the native global option; these commands print no color.
+    #[arg(long, global = true)]
+    color: Option<String>,
     #[command(subcommand)]
     command: SelectionCommand,
 }
@@ -161,8 +164,14 @@ fn main() -> miette::Result<()> {
     operations::materialize(&invocation, &scan, &workspace, &state, &defaults)
 }
 
+/// PIXI_NO_INSTALL/PIXI_FROZEN/PIXI_LOCKED are plain clap flags in Pixi: only
+/// `true` sets them, and native Pixi itself rejects values such as `1`.
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+    std::env::var(name).is_ok_and(|value| is_true(&value))
+}
+
+fn is_true(value: &str) -> bool {
+    value == "true"
 }
 
 fn state_lock(directory: &std::path::Path) -> miette::Result<std::fs::File> {
@@ -286,8 +295,14 @@ fn manage(invocation: cli::Invocation) -> miette::Result<()> {
 }
 
 fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
-    let json = invocation.args == [OsString::from("--json")];
-    if !json && !invocation.args.is_empty() {
+    // `--color VALUE` before the subcommand arrives here; doctor has no colors.
+    let mut args = invocation.args.clone();
+    if let Some(index) = args.iter().position(|arg| arg == "--color") {
+        args.drain(index..(index + 2).min(args.len()));
+    }
+    args.retain(|arg| !arg.to_string_lossy().starts_with("--color="));
+    let json = args == [OsString::from("--json")];
+    if !json && !args.is_empty() {
         miette::bail!("usage: pixi subset [--pixi PATH] doctor [--json]");
     }
     let help = pixi::help(&invocation.pixi, "install")?;
@@ -322,4 +337,15 @@ fn doctor(invocation: cli::Invocation) -> miette::Result<()> {
         miette::bail!("installed Pixi lacks install --only");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn environment_flags_follow_native_bool_parsing() {
+        assert!(super::is_true("true"));
+        for value in ["", "0", "1", "false", "TRUE", "yes"] {
+            assert!(!super::is_true(value), "{value}");
+        }
+    }
 }

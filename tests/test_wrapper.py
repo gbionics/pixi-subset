@@ -51,7 +51,8 @@ class WrapperTests(unittest.TestCase):
     def call(self, *args, expected=0):
         result = subprocess.run([str(BINARY), '--pixi', str(self.pixi), *args], env=self.env,
                                 capture_output=True, text=True, cwd=self.root)
-        self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
+        if expected is not None:
+            self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
         return result
 
     def calls(self):
@@ -103,7 +104,24 @@ class WrapperTests(unittest.TestCase):
                 self.assertIn('--only', installation)
                 self.assertIn(package, installation)
                 self.assertNotIn('--subset-file', installation)
+                only = [installation[i + 1] for i, arg in enumerate(installation) if arg == '--only']
+                # Native --only <pypi package> installs python without python's
+                # own dependencies, so python must be named as a root as well.
+                self.assertEqual('python' in only, package == 'demo', only)
                 # This verifies delegation only, not a real source/PyPI build.
+
+    def test_color_is_accepted_before_subset_commands(self):
+        self.call('--color', 'always', 'exclude', '--all')
+        self.assertEqual(json.loads(self.call('--color=never', 'show', '--json').stdout), [])
+        self.assertIn('install_only', json.loads(self.call('--color', 'always', 'doctor', '--json').stdout))
+
+    def test_only_true_sets_native_boolean_variables(self):
+        # PIXI_NO_INSTALL=1 is not a set flag (native Pixi rejects it), so the
+        # wrapper must not treat it as a request to skip installation.
+        self.env['PIXI_NO_INSTALL'] = '1'
+        self.call('exclude', '--all'); self.call('insert', 'planner')
+        self.call('run', 'echo', 'hi', expected=None)
+        self.assertNotEqual(self.calls()[-1][:2], ['run', '--no-install'])
 
     def test_native_help_is_not_a_pinned_inventory(self):
         self.call('install', '--help')

@@ -123,6 +123,12 @@ fn make_plan(
         }
         roots = only;
     }
+    // Native `--only <pypi package>` installs `python` itself but not python's
+    // own dependencies (checked on Pixi 0.85/0.86). Naming python as a root
+    // makes native Pixi install that closure too, as `subset list` shows it.
+    if graph.packages.contains_key("python") && roots.iter().any(|root| graph.is_pypi(root)) {
+        roots.insert("python".into());
+    }
     let prefix = workspace.environment(name)?.prefix()?.to_path_buf();
     if workspace
         .environment(name)?

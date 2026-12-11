@@ -71,6 +71,7 @@ each command is printed to stderr before it is executed.
 ## Install
 
 ```sh
+git clone https://github.com/gbionics/pixi-subset
 pixi run install-as pixi-subset
 ```
 

@@ -51,6 +51,11 @@ Details that used to be in README are recorded here.
 - Without -e, the environment is `default`, or PIXI_ENVIRONMENT_NAME when inside
   a Pixi shell/run (PIXI_IN_SHELL) of the same manifest (PIXI_PROJECT_MANIFEST),
   as native Pixi does; a variable inherited from another workspace is ignored.
+- When a root is a PyPI package, `python` is passed as an extra `--only` root:
+  native `--only <pypi package>` installs python but not python's own dependencies
+  (checked on 0.85/0.86). PIXI_NO_INSTALL/PIXI_FROZEN/PIXI_LOCKED are set only by
+  the exact value `true`, as native clap flags; native rejects other values.
+  `--color` is accepted before selection commands and doctor.
 - `--pixi PATH` before the subcommand or PIXI_SUBSET_PIXI chooses the executable.
   PIXI_SUBSET_TRACE (not empty/0/false) prints every native command to stderr,
   shell-quoted, before running it; every spawn must go through pixi::trace.
@@ -151,7 +156,8 @@ pixi run probe-pixi
 The tests drive the `pixi` found in the active environment. The default
 environment has the newest locked Pixi; `pixi085` and `pixi086` pin the supported
 native releases, and CI runs the whole list in each (`pixi run -e pixi085 smoke`).
-Add an environment and a CI matrix entry when supporting another release.
+Add an environment and a CI matrix entry when supporting another release. A
+separate non-blocking CI job runs probe-pixi against the newest Pixi release.
 
 Build-debug precedes Python integration tests. smoke.py uses real native Pixi
 and tiny offline archives for fresh selective installation, the locked subset listing,
